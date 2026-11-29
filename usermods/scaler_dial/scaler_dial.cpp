@@ -16,8 +16,13 @@
 //                         "fx":["Farbe",...],"host":"scaler","ip":"192.168.1.40"}}
 //                 {"st":{"slot":1,"bri":180,"on":true,"ddp":true,"fxm":3,"fxc":"FFA000"}}
 //                 {"ping":1}
+//  logos        : dial -> main {"getlogo":"<id>"}, main -> dial {"logo":{"id":"<id>","n":total,"o":offset,"d":"<base64>"}},
+//                 dial -> main {"lack":{"id":"<id>","o":received}} after every chunk (stop and wait)
+//  screenshot   : main -> dial {"shot":1}, dial -> main {"shot":{"n":total,"o":offset,"d":"<base64>"}},
+//                 main -> dial {"sack":received}
 #include "wled.h"
 #include "dial_display.h"
+#include "dial_codec.h"
 #include "soc/gpio_reg.h"
 #include <math.h>
 
@@ -32,6 +37,12 @@ constexpr int FX_NAME_MAX = 15;
 constexpr int MAX_PRESET_LIST = 16;
 constexpr int PRESET_SCAN_MAX_ID = 100;
 constexpr size_t RX_BUF = 1536;
+constexpr size_t CHUNK_RAW = 600;                       // payload per logo/screenshot chunk
+constexpr size_t CHUNK_B64 = (CHUNK_RAW + 2) / 3 * 4;
+constexpr size_t LOGO_MAX_BYTES = 200 * 1024;
+constexpr uint32_t CHUNK_TIMEOUT_MS = 1000;
+constexpr uint32_t LOGO_RETRY_MS = 60000;
+constexpr int DISP_W = 240, DISP_H = 240;
 
 constexpr uint32_t LINK_TIMEOUT_MS = 5000;
 constexpr uint32_t PING_MS = 2000;
@@ -156,6 +167,7 @@ class ScalerDialUsermod : public Usermod {
     uint8_t _dispBright = 80;
     uint8_t _fxCount = 0;
     char _fxName[MAX_FX][FX_NAME_MAX + 1] = {};
+    char _slotLogo[MAX_SLOTS][9] = {};
     char _mainHost[33] = "";
     char _mainIp[16] = "";
 
@@ -188,6 +200,26 @@ class ScalerDialUsermod : public Usermod {
     uint8_t _presetCount = 0;
     uint8_t _presetId[MAX_PRESET_LIST] = {};
     char _presetName[MAX_PRESET_LIST][SLOT_NAME_LEN + 1] = {};
+
+    // logos: files /scl_<id>.img in the WLED file system, decoded into a 240x240 sprite when shown
+    LGFX_Sprite _logoSpr{&_lcd};
+    bool _logoSprOk = false;
+    char _logoShown[9] = "";             // id currently decoded into _logoSpr
+    bool _logoShownOk = false;
+    char _lgReq[9] = "";                 // logo being requested/received
+    uint32_t _lgReqAt = 0;
+    uint32_t _lgRecvOff = 0, _lgTotal = 0;
+    File _lgFile;
+    char _lgFailed[MAX_SLOTS][9] = {};   // ids the main controller does not have (retried after a while)
+    uint32_t _lgFailedAt = 0;
+    bool _cleanupDue = false;
+
+    // screenshot
+    uint8_t* _shot = nullptr;
+    size_t _shotLen = 0, _shotOff = 0, _shotLast = 0;
+    bool _shotActive = false;
+    uint32_t _shotSentAt = 0;
+    uint8_t _shotTries = 0;
 
     static const char _name[];
     static const char _enabledStr[];
@@ -267,6 +299,9 @@ class ScalerDialUsermod : public Usermod {
             _slotColor[n] = parseHex(s[F("c")] | "", _slotColor[n]);
             int f = s[F("f")] | 0;
             _slotFont[n] = (f >= 0 && f < NUM_FONTS) ? f : 0;
+            const char* lg = s[F("lg")] | "";
+            if (scaler_dial::validLogoId(lg)) strlcpy(_slotLogo[n], lg, sizeof(_slotLogo[n]));
+            else _slotLogo[n][0] = 0;
             n++;
           }
           if (n > 0) _slotCount = n;
@@ -289,8 +324,15 @@ class ScalerDialUsermod : public Usermod {
         strlcpy(_mainHost, cfg[F("host")] | (const char*)_mainHost, sizeof(_mainHost));
         strlcpy(_mainIp, cfg[F("ip")] | (const char*)_mainIp, sizeof(_mainIp));
         _haveCfg = true;
+        _cleanupDue = true;
+        _logoShown[0] = 0;   // re-check the shown logo
         _dirty = true;
       }
+
+      JsonObject lg = root[F("logo")];
+      if (!lg.isNull()) handleLogoChunk(lg);
+      if (root[F("shot")].is<int>()) startShot();
+      if (root[F("sack")].is<long>()) handleShotAck(root[F("sack")].as<long>());
 
       JsonObject st = root[F("st")];
       if (!st.isNull()) {
@@ -304,6 +346,172 @@ class ScalerDialUsermod : public Usermod {
         _fxColor = parseHex(st[F("fxc")] | "", _fxColor);
         _dirty = true;
       }
+    }
+
+    // ---------------------------------------------------------------- logos
+    static void logoFile(const char* id, char* path, size_t n) { snprintf(path, n, "/scl_%s.img", id); }
+
+    bool haveLogo(const char* id) {
+      if (!id[0]) return false;
+      char p[24];
+      logoFile(id, p, sizeof(p));
+      return WLED_FS.exists(p);
+    }
+
+    bool logoFailed(const char* id) const {
+      for (int i = 0; i < MAX_SLOTS; i++) if (strcmp(_lgFailed[i], id) == 0) return true;
+      return false;
+    }
+
+    void markLogoFailed(const char* id) {
+      for (int i = 0; i < MAX_SLOTS; i++) if (!_lgFailed[i][0]) { strlcpy(_lgFailed[i], id, sizeof(_lgFailed[i])); break; }
+      _lgFailedAt = millis();
+    }
+
+    void sendLogoAck() {
+      char buf[64];
+      snprintf(buf, sizeof(buf), "{\"lack\":{\"id\":\"%s\",\"o\":%lu}}", _lgReq, (unsigned long)_lgRecvOff);
+      sendLine(buf);
+    }
+
+    void abortLogo() {
+      if (_lgFile) _lgFile.close();
+      WLED_FS.remove("/scl_tmp");
+      _lgReq[0] = 0;
+    }
+
+    // one chunk of a logo file from the main controller
+    void handleLogoChunk(JsonObject lg) {
+      const char* id = lg[F("id")] | "";
+      long total = lg[F("n")] | -1L, off = lg[F("o")] | -1L;
+      const char* d = lg[F("d")] | "";
+      if (!_lgReq[0] || strcmp(id, _lgReq) != 0 || off < 0) return;
+      if (total <= 0 || total > (long)LOGO_MAX_BYTES) { markLogoFailed(_lgReq); abortLogo(); return; }
+      _lgReqAt = millis();
+      if (off == 0 && _lgRecvOff == 0 && !_lgFile) {
+        _lgFile = WLED_FS.open("/scl_tmp", "w");
+        if (!_lgFile) { abortLogo(); return; }
+        _lgTotal = total;
+      }
+      if ((uint32_t)off == _lgRecvOff && _lgFile) {
+        static uint8_t buf[CHUNK_RAW];
+        long k = scaler_dial::b64Decode(d, buf, sizeof(buf));
+        if (k <= 0 || _lgRecvOff + k > _lgTotal || _lgFile.write(buf, k) != (size_t)k) { abortLogo(); return; }
+        _lgRecvOff += k;
+      }
+      sendLogoAck();   // also repeats the ack for a duplicate chunk
+      if (_lgRecvOff >= _lgTotal && _lgFile) {
+        _lgFile.close();
+        char p[24];
+        logoFile(_lgReq, p, sizeof(p));
+        WLED_FS.remove(p);
+        WLED_FS.rename("/scl_tmp", p);
+        _lgReq[0] = 0;
+        _logoShown[0] = 0;
+        _dirty = true;
+      }
+    }
+
+    // asks for the next missing logo of the configured slots
+    void requestLogos(uint32_t now) {
+      if (_lgReq[0]) {
+        if (now - _lgReqAt > 3 * CHUNK_TIMEOUT_MS + 2000) abortLogo();   // main controller gave up
+        return;
+      }
+      if (_lgFailedAt && now - _lgFailedAt > LOGO_RETRY_MS) { memset(_lgFailed, 0, sizeof(_lgFailed)); _lgFailedAt = 0; }
+      for (int k = 0; k < _slotCount; k++) {
+        const char* id = _slotLogo[k];
+        if (!id[0] || haveLogo(id) || logoFailed(id)) continue;
+        strlcpy(_lgReq, id, sizeof(_lgReq));
+        _lgRecvOff = 0;
+        _lgTotal = 0;
+        _lgReqAt = now;
+        char buf[40];
+        snprintf(buf, sizeof(buf), "{\"getlogo\":\"%s\"}", id);
+        sendLine(buf);
+        return;
+      }
+    }
+
+    // removes logo files no slot uses any more
+    void cleanupLogos() {
+      File dir = WLED_FS.open("/");
+      if (!dir) return;
+      char del[8][24];
+      int nd = 0;
+      for (File f = dir.openNextFile(); f && nd < 8; f = dir.openNextFile()) {
+        const char* name = f.name();
+        if (name[0] == '/') name++;
+        bool isLogo = strncmp(name, "scl_", 4) == 0 && strlen(name) == 16;
+        f.close();
+        if (!isLogo) continue;
+        char id[9];
+        memcpy(id, name + 4, 8);
+        id[8] = 0;
+        bool used = false;
+        for (int k = 0; k < _slotCount && !used; k++) used = strcmp(_slotLogo[k], id) == 0;
+        if (!used) snprintf(del[nd++], sizeof(del[0]), "/%s", name);
+      }
+      dir.close();
+      for (int i = 0; i < nd; i++) WLED_FS.remove(del[i]);
+    }
+
+    // decodes the logo of a slot into _logoSpr; returns true when it can be shown
+    bool loadLogo(int slot) {
+      if (!_logoSprOk) return false;
+      const char* id = _slotLogo[constrain(slot, 1, MAX_SLOTS) - 1];
+      if (!id[0]) return false;
+      if (strcmp(id, _logoShown) == 0) return _logoShownOk;
+      strlcpy(_logoShown, id, sizeof(_logoShown));
+      _logoShownOk = false;
+      char p[24];
+      logoFile(id, p, sizeof(p));
+      File f = WLED_FS.open(p, "r");
+      if (!f) return false;
+      size_t len = f.size();
+      uint8_t* buf = (len > 8 && len <= LOGO_MAX_BYTES) ? (uint8_t*)p_malloc(len) : nullptr;
+      if (buf && f.read(buf, len) == len) {
+        _logoSpr.fillSprite(COL_BG);
+        if (buf[0] == 0x89) _logoShownOk = _logoSpr.drawPng(buf, len, 0, 0);
+        else if (buf[0] == 0xFF && buf[1] == 0xD8) _logoShownOk = _logoSpr.drawJpg(buf, len, 0, 0);
+      }
+      f.close();
+      if (buf) p_free(buf);
+      return _logoShownOk;
+    }
+
+    // ---------------------------------------------------------------- screenshot
+    void sendShotChunk() {
+      static char b64[CHUNK_B64 + 1];
+      static char line[CHUNK_B64 + 64];
+      size_t len = _shotLen - _shotOff;
+      if (len > CHUNK_RAW) len = CHUNK_RAW;
+      scaler_dial::b64Encode(_shot + _shotOff, len, b64, sizeof(b64));
+      snprintf(line, sizeof(line), "{\"shot\":{\"n\":%u,\"o\":%u,\"d\":\"%s\"}}", (unsigned)_shotLen, (unsigned)_shotOff, b64);
+      sendLine(line);
+      _shotLast = len;
+      _shotSentAt = millis();
+    }
+
+    // compresses the current screen (the sprite that was pushed last) and starts sending it
+    void startShot() {
+      if (!_canvasOk || _shotActive) return;
+      if (!_shot) _shot = (uint8_t*)p_malloc(scaler_dial::rleMaxSize(DISP_W, DISP_H));
+      if (!_shot) return;
+      _shotLen = scaler_dial::rleEncode565((const uint8_t*)_canvas.getBuffer(), DISP_W, DISP_H, _shot, scaler_dial::rleMaxSize(DISP_W, DISP_H));
+      if (!_shotLen) return;
+      _shotOff = 0;
+      _shotTries = 0;
+      _shotActive = true;
+      sendShotChunk();
+    }
+
+    void handleShotAck(long received) {
+      if (!_shotActive || received != (long)(_shotOff + _shotLast)) return;
+      _shotOff += _shotLast;
+      _shotTries = 0;
+      if (_shotOff >= _shotLen) { _shotActive = false; return; }
+      sendShotChunk();
     }
 
     // ---------------------------------------------------------------- input
@@ -532,6 +740,8 @@ class ScalerDialUsermod : public Usermod {
 
     void drawHome(LovyanGFX& d, uint32_t now) {
       uint32_t col = _on ? slotColor(_slot) : COL_DIM;
+      bool logo = _canvasOk && loadLogo(_slot);
+      if (logo) _logoSpr.pushSprite(&_canvas, 0, 0);   // logo first, ring and texts on top
       if (_ringW) {
         d.fillArc(CX, CY, RING_OUTER - _ringW, RING_OUTER, GAUGE_START, GAUGE_START + GAUGE_SPAN, COL_TRACK);
         float end = GAUGE_START + GAUGE_SPAN * _bri / 255.0f;
@@ -547,7 +757,7 @@ class ScalerDialUsermod : public Usermod {
         d.drawString(pct, CX, CY);
         d.setTextSize(1);
         drawSmall(d, "Helligkeit", CY + 52, COL_DIM);
-      } else {
+      } else if (!logo) {
         drawSlotLabel(d, _slot);
       }
       if (!linked(now)) drawSmall(d, "keine Verbindung", 206, COL_RED);
@@ -556,9 +766,11 @@ class ScalerDialUsermod : public Usermod {
 
     void drawSlotSelect(LovyanGFX& d) {
       uint32_t col = slotColor(_selSlot);
+      bool logo = _canvasOk && loadLogo(_selSlot);
+      if (logo) _logoSpr.pushSprite(&_canvas, 0, 0);
       if (_ringW) d.fillArc(CX, CY, RING_OUTER - _ringW, RING_OUTER, 0, 360, col);
       drawSmall(d, "Programmplatz", 34 + _ringW / 2, _menuColor);
-      drawSlotLabel(d, _selSlot);
+      if (!logo) drawSlotLabel(d, _selSlot);
       char pos[12];
       snprintf(pos, sizeof(pos), "%d / %d", _selSlot, _slotCount);
       drawSmall(d, pos, 206 - _ringW / 2, COL_DIM);
@@ -658,12 +870,16 @@ class ScalerDialUsermod : public Usermod {
       if (_lcdOk) {
         _canvas.setPsram(true);
         _canvas.setColorDepth(16);
-        _canvasOk = _canvas.createSprite(240, 240) != nullptr;
+        _canvasOk = _canvas.createSprite(DISP_W, DISP_H) != nullptr;
+        _logoSpr.setPsram(true);
+        _logoSpr.setColorDepth(16);
+        _logoSprOk = _logoSpr.createSprite(DISP_W, DISP_H) != nullptr;
         _lcd.fillScreen(COL_BG);
       }
 #if ARDUINO_USB_MODE
       Serial.setTxTimeoutMs(0);   // never block WLED when no USB host is reading
 #endif
+      Serial.setRxBufferSize(4096);   // a logo chunk line is about 900 bytes
       _dirty = true;
     }
 
@@ -680,7 +896,18 @@ class ScalerDialUsermod : public Usermod {
         if (_haveCfg && linked(now)) sendLine("{\"ping\":1}");
         else sendHello();
       }
-      if (!linked(now)) _haveCfg = false;   // ask for the configuration again after a reconnect
+      if (!linked(now)) {
+        _haveCfg = false;   // ask for the configuration again after a reconnect
+        _shotActive = false;
+        if (_lgReq[0]) abortLogo();
+      } else if (_haveCfg) {
+        if (_cleanupDue) { _cleanupDue = false; cleanupLogos(); }
+        if (!_shotActive) requestLogos(now);
+      }
+      if (_shotActive && now - _shotSentAt > CHUNK_TIMEOUT_MS) {
+        if (++_shotTries > 5) _shotActive = false;
+        else sendShotChunk();
+      }
 
       if (!_lcdOk) return;
       handleUi(now);

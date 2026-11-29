@@ -36,6 +36,14 @@ and uploads the binaries as the artifact `scaler-dial-firmware`.
 | Press | choose program slot (turn, press to confirm) |
 | Long press | short menu: on/off, FX effect, FX colour, WLED presets, info |
 
+## Logos and preview
+
+- Each program slot of the main controller can have a logo (PNG or JPG, 240x240, prepared in the main controller's
+  web UI). The dial requests missing logos over USB and stores them as `/scl_<id>.img` in the WLED file system.
+  A slot with a logo shows the logo instead of its name; the brightness ring is drawn on top.
+- On request of the main controller the dial sends a compressed screenshot of its display, which the main
+  controller's web UI shows as a live preview while the dial is connected.
+
 ## JSON API
 
 `{"scaler":{"slot":2}}`, `{"scaler":{"bri":200}}` and `{"scaler":{"on":false}}` can be sent to `/json/state`
