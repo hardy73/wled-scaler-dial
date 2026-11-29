@@ -1,0 +1,52 @@
+# Scaler Dial (Nextion ONX2424G013)
+
+WLED usermod for the round Nextion ONX2424G013 dial when it is used as the control panel of the
+"LED Strip Scaler" main controller.
+
+- WLED renders its effects on the dial and sends the pixels to the main controller with a normal
+  WLED LED output of type **DDP RGB (network)**.
+- The dial is plugged into the main controller with its USB-C cable. The main controller is USB host,
+  powers the dial and exchanges control messages with this usermod (one JSON object per line).
+- Display and knob show the active program slot of the main controller and control its master brightness.
+
+## Build
+
+```
+cp usermods/scaler_dial/platformio_override.ini platformio_override.ini
+npm ci
+pio run -e scaler_dial
+```
+
+The GitHub workflow `.github/workflows/scaler-dial.yml` builds the same environment on every push to `main`
+and uploads the binaries as the artifact `scaler-dial-firmware`.
+
+`WLED_DISABLE_ADALIGHT` is set, because the USB serial port is used for the link to the main controller.
+
+## WLED setup
+
+1. LED settings: one output of type **DDP RGB (network)**, length = number of WLED pixels (e.g. 300),
+   address = the main controller (IP address or its mDNS name, e.g. `scaler`).
+2. Segments, effects and presets as usual.
+
+## Knob
+
+| Action | Function |
+| --- | --- |
+| Turn | master brightness of all outputs of the main controller |
+| Press | choose program slot (turn, press to confirm) |
+| Long press | short menu: on/off, FX effect, FX colour, WLED presets, info |
+
+## JSON API
+
+`{"scaler":{"slot":2}}`, `{"scaler":{"bri":200}}` and `{"scaler":{"on":false}}` can be sent to `/json/state`
+or stored in a preset (API command field). The dial forwards them to the main controller.
+
+## Settings
+
+| Key | Meaning |
+| --- | --- |
+| `enabled` | usermod on/off |
+| `encDir` | `1` or `-1` to reverse the knob |
+| `encCounts` | `4` (default) or `2` counts per detent |
+
+AI-assisted: this usermod was written with the help of an AI system (Claude).
