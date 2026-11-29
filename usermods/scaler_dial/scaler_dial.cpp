@@ -46,7 +46,11 @@ constexpr int DISP_W = 240, DISP_H = 240;
 
 constexpr uint32_t LINK_TIMEOUT_MS = 5000;
 constexpr uint32_t PING_MS = 2000;
-constexpr uint32_t LONG_PRESS_MS = 1000;
+constexpr uint32_t LONG_PRESS_MS = 1000;      // menu (control mode 0) and "back" in menus
+constexpr uint32_t BRI_HOLD_MS = 1500;        // control modes 1/2: release after 1.5 s = brightness
+constexpr uint32_t MENU_HOLD_MS = 5000;       // control modes 1/2: hold 5 s = menu
+constexpr uint32_t HOLD_ANIM_MS = 250;        // the ring starts filling after this
+constexpr uint32_t BRI_MODE_TIMEOUT_MS = 3000;
 constexpr uint32_t CLICK_MAX_MS = 500;
 constexpr uint32_t DEBOUNCE_MS = 25;
 constexpr uint32_t SLOT_TIMEOUT_MS = 5000;
@@ -127,9 +131,9 @@ uint32_t parseHex(const char* s, uint32_t def) {
 
 class ScalerDialUsermod : public Usermod {
   private:
-    enum class Ui : uint8_t { Home, SlotSelect, Menu, List, Info };
+    enum class Ui : uint8_t { Home, SlotSelect, Menu, List, Info, Bri };
     enum class ListKind : uint8_t { Fx, FxColor, Preset };
-    enum class Btn : uint8_t { None, Click, Long };
+    enum class Btn : uint8_t { None, Click, Long, Mid };   // Mid: released after BRI_HOLD_MS (modes 1/2)
 
     // settings (usermod settings page)
     bool _enabled = true;
@@ -164,6 +168,7 @@ class ScalerDialUsermod : public Usermod {
     uint32_t _menuColor = 0xFFA500;
     uint8_t _ringW = 12;
     uint8_t _dispBright = 80;
+    uint8_t _ctlMode = 0;   // 0: turn = brightness, press = slot | 1: turn + press = slot, 1.5 s = brightness, 5 s = menu | 2: turn = slot directly, 1.5 s / 5 s
     uint8_t _fxCount = 0;
     char _fxName[MAX_FX][FX_NAME_MAX + 1] = {};
     char _slotLogo[MAX_SLOTS][9] = {};
@@ -308,6 +313,8 @@ class ScalerDialUsermod : public Usermod {
         _menuColor = parseHex(cfg[F("menu")] | "", _menuColor);
         int ring = cfg[F("ring")] | (int)_ringW;
         _ringW = constrain(ring, 0, 30);
+        int ctl = cfg[F("ctl")] | (int)_ctlMode;
+        _ctlMode = constrain(ctl, 0, 2);
         int disp = cfg[F("disp")] | (int)_dispBright;
         _dispBright = constrain(disp, 10, 100);
         JsonArray fx = cfg[F("fx")];
@@ -521,20 +528,37 @@ class ScalerDialUsermod : public Usermod {
       return det * _encDir;
     }
 
-    Btn readButton(uint32_t now) {
+    // twoStage (home screen in control modes 1/2): release after 1.5 s = Mid, holding 5 s = Long.
+    // Otherwise holding 1 s = Long. A press released within 0.5 s is a Click.
+    Btn readButton(uint32_t now, bool twoStage) {
       bool r = digitalRead(KEY_PIN) == LOW;
       if (r != _keyRaw) { _keyRaw = r; _keyChangedAt = now; }
       if (now - _keyChangedAt >= DEBOUNCE_MS) _keyStable = _keyRaw;
       bool p = _keyStable;
       Btn ev = Btn::None;
+      uint32_t longMs = twoStage ? MENU_HOLD_MS : LONG_PRESS_MS;
       if (p && !_btnWas) { _btnDownAt = now; _longFired = false; }
-      if (p && !_longFired && now - _btnDownAt >= LONG_PRESS_MS) { _longFired = true; ev = Btn::Long; }
-      if (!p && _btnWas && !_longFired && now - _btnDownAt <= CLICK_MAX_MS) ev = Btn::Click;
+      if (p && !_longFired && now - _btnDownAt >= longMs) { _longFired = true; ev = Btn::Long; }
+      if (!p && _btnWas && !_longFired) {
+        uint32_t held = now - _btnDownAt;
+        if (held <= CLICK_MAX_MS) ev = Btn::Click;
+        else if (twoStage && held >= BRI_HOLD_MS) ev = Btn::Mid;
+      }
       _btnWas = p;
       return ev;
     }
 
+    // ms the knob has been held so far (0 when released or after the long action fired)
+    uint32_t heldMs(uint32_t now) const { return (_btnWas && !_longFired) ? now - _btnDownAt : 0; }
+
     void go(Ui ui, uint32_t now) { _ui = ui; _uiSince = now; _dirty = true; }
+
+    void turnBrightness(int det) {
+      int step = abs(det) > 1 ? 12 : 5;   // faster when the knob is turned quickly
+      _bri = constrain((int)_bri + det * step, 0, 255);
+      _briDirty = true;
+      _dirty = true;
+    }
 
     void scanPresets() {
       _presetCount = 0;
@@ -567,21 +591,34 @@ class ScalerDialUsermod : public Usermod {
 
     void handleUi(uint32_t now) {
       int det = readDetents();
-      Btn ev = readButton(now);
+      bool twoStage = _ui == Ui::Home && _ctlMode != 0;
+      Btn ev = readButton(now, twoStage);
       bool link = linked(now);
+      if (_ui == Ui::Home && heldMs(now) >= HOLD_ANIM_MS) _dirty = true;   // ring fills while the knob is held
 
       switch (_ui) {
         case Ui::Home:
-          if (det != 0) {
-            int step = abs(det) > 1 ? 12 : 5;   // faster when the knob is turned quickly
-            _bri = constrain((int)_bri + det * step, 0, 255);
-            _briDirty = true;
-            _briOverlayUntil = now + BRI_OVERLAY_MS;
+          if (_ctlMode == 0) {
+            if (det != 0) { turnBrightness(det); _briOverlayUntil = now + BRI_OVERLAY_MS; }
+            if (ev == Btn::Click && link && _slotCount > 0) { _selSlot = _slot; go(Ui::SlotSelect, now); }
+          } else if (_ctlMode == 1) {
+            if (det != 0 && link && _slotCount > 0) {          // turning picks a slot, press confirms
+              _selSlot = ((_slot - 1 + det) % _slotCount + _slotCount) % _slotCount + 1;
+              go(Ui::SlotSelect, now);
+            }
+          } else if (det != 0 && link && _slotCount > 0) {     // turning switches the slot directly
+            _slot = ((_slot - 1 + det) % _slotCount + _slotCount) % _slotCount + 1;
+            sendInt("slot", _slot);
             _dirty = true;
           }
-          if (ev == Btn::Click && link && _slotCount > 0) { _selSlot = _slot; go(Ui::SlotSelect, now); }
+          if (ev == Btn::Mid) go(Ui::Bri, now);
           if (ev == Btn::Long) { _sel = 0; go(Ui::Menu, now); }
           if (_briOverlayUntil && now > _briOverlayUntil) { _briOverlayUntil = 0; _dirty = true; }
+          break;
+
+        case Ui::Bri:
+          if (det != 0) { turnBrightness(det); _uiSince = now; }
+          if (ev == Btn::Click || ev == Btn::Long || now - _uiSince > BRI_MODE_TIMEOUT_MS) go(Ui::Home, now);
           break;
 
         case Ui::SlotSelect:
@@ -746,33 +783,58 @@ class ScalerDialUsermod : public Usermod {
       else { d.fillArc(CX, CY, r0, r1, 270, 360, col); d.fillArc(CX, CY, r0, r1, 0, end - 360.0f, col); }
     }
 
+    // Brightness gauge in the menu colour (full circle at 100 %) with the value in the middle
+    void drawBriGauge(LovyanGFX& d, bool logo) {
+      int w = _ringW ? _ringW : GAUGE_DEFAULT_W;      // the gauge is shown even when the ring is off
+      d.fillArc(CX, CY, RING_OUTER - w, RING_OUTER, 0, 360, COL_TRACK);
+      arcFromTop(d, RING_OUTER - w, RING_OUTER, 360.0f * _bri / 255.0f, _menuColor);
+      if (logo) d.fillCircle(CX, CY, RING_OUTER - w - 6, COL_BG);
+      char pct[8];
+      snprintf(pct, sizeof(pct), "%d%%", (_bri * 100 + 127) / 255);
+      d.setFont(&fonts::FreeSansBold24pt7b);
+      d.setTextSize(1.5f);
+      d.setTextDatum(middle_center);
+      d.setTextColor(_menuColor);
+      d.drawString(pct, CX, CY - 4);
+      d.setTextSize(1);
+      drawSmall(d, "Helligkeit", CY + 48, COL_DIM);
+    }
+
+    // While the knob is held on the home screen the ring fills up from the top, like the old dial.
+    // Mode 0: one turn up to the menu (1 s). Modes 1/2: first turn up to brightness (1.5 s), then a second one up to the menu (5 s).
+    void drawHoldRing(LovyanGFX& d, uint32_t held) {
+      if (held < HOLD_ANIM_MS) return;
+      int w = _ringW ? _ringW : GAUGE_DEFAULT_W;
+      if (_ctlMode == 0) {
+        arcFromTop(d, RING_OUTER - w, RING_OUTER, 360.0f * min(1.0f, (held - HOLD_ANIM_MS) / float(LONG_PRESS_MS - HOLD_ANIM_MS)), _menuColor);
+        return;
+      }
+      if (held < BRI_HOLD_MS) {
+        arcFromTop(d, RING_OUTER - w, RING_OUTER, 360.0f * (held - HOLD_ANIM_MS) / float(BRI_HOLD_MS - HOLD_ANIM_MS), _menuColor);
+      } else {
+        d.fillArc(CX, CY, RING_OUTER - w, RING_OUTER, 0, 360, _menuColor);
+        arcFromTop(d, RING_OUTER - w, RING_OUTER, 360.0f * min(1.0f, (held - BRI_HOLD_MS) / float(MENU_HOLD_MS - BRI_HOLD_MS)), COL_TEXT);
+        drawSmall(d, "loslassen: Helligkeit", 206, _menuColor);
+      }
+    }
+
     // Home screen: closed ring in the slot colour; while the brightness is being changed the ring becomes
-    // a gauge in the menu colour (full circle at 100 %) with the value in the middle.
+    // the brightness gauge.
     void drawHome(LovyanGFX& d, uint32_t now) {
       uint32_t col = _on ? slotColor(_slot) : COL_DIM;
       bool adjusting = _briOverlayUntil != 0;
       bool logo = _canvasOk && loadLogo(_slot);
       if (logo) _logoSpr.pushSprite(&_canvas, 0, 0);   // logo first, ring and texts on top
+      uint32_t held = heldMs(now);
       if (adjusting) {
-        int w = _ringW ? _ringW : GAUGE_DEFAULT_W;      // the gauge is shown even when the ring is off
-        d.fillArc(CX, CY, RING_OUTER - w, RING_OUTER, 0, 360, COL_TRACK);
-        arcFromTop(d, RING_OUTER - w, RING_OUTER, 360.0f * _bri / 255.0f, _menuColor);
-        if (logo) d.fillCircle(CX, CY, RING_OUTER - w - 6, COL_BG);
-        char pct[8];
-        snprintf(pct, sizeof(pct), "%d%%", (_bri * 100 + 127) / 255);
-        d.setFont(&fonts::FreeSansBold24pt7b);
-        d.setTextSize(1.5f);
-        d.setTextDatum(middle_center);
-        d.setTextColor(_menuColor);
-        d.drawString(pct, CX, CY - 4);
-        d.setTextSize(1);
-        drawSmall(d, "Helligkeit", CY + 48, COL_DIM);
+        drawBriGauge(d, logo);
       } else {
         if (_ringW) d.fillArc(CX, CY, RING_OUTER - _ringW, RING_OUTER, 0, 360, col);
         if (!logo) drawSlotLabel(d, _slot);
+        drawHoldRing(d, held);
       }
       if (!linked(now)) drawSmall(d, "keine Verbindung", 206, COL_RED);
-      else if (!_on && !adjusting) drawSmall(d, "AUS", 206, COL_DIM);
+      else if (!_on && !adjusting && held < BRI_HOLD_MS) drawSmall(d, "AUS", 206, COL_DIM);
     }
 
     void drawSlotSelect(LovyanGFX& d) {
@@ -849,6 +911,12 @@ class ScalerDialUsermod : public Usermod {
                    listCount(), _sel, _listKind == ListKind::FxColor);
           break;
         case Ui::Info: drawInfo(d, now); break;
+        case Ui::Bri: {
+          bool logo = _canvasOk && loadLogo(_slot);
+          if (logo) _logoSpr.pushSprite(&_canvas, 0, 0);
+          drawBriGauge(d, logo);
+          break;
+        }
       }
       if (_canvasOk) _canvas.pushSprite(0, 0);
       _dirty = false;

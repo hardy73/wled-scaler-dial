@@ -30,11 +30,18 @@ and uploads the binaries as the artifact `scaler-dial-firmware`.
 
 ## Knob
 
-| Action | Function |
-| --- | --- |
-| Turn | master brightness of all outputs of the main controller |
-| Press | choose program slot (turn, press to confirm) |
-| Long press | short menu: on/off, FX effect, FX colour, WLED presets, info |
+The control mode is chosen in the main controller's web UI (Dial tab):
+
+| Mode | Turn | Short press | Hold 1 s | Hold 1.5 s, release | Hold 5 s |
+| --- | --- | --- | --- | --- | --- |
+| 1 | master brightness | choose slot (turn, press) | menu | – | – |
+| 2 | choose slot, press to confirm | confirm | – | brightness (turn, press or 3 s) | menu |
+| 3 | switch slot directly | – | – | brightness (turn, press or 3 s) | menu |
+
+While the knob is held on the home screen the ring fills up from the top (mode 1: up to the menu; modes 2/3:
+first up to brightness, then a second time up to the menu). In menus a 1 s hold goes back.
+The ring is closed in the slot colour; while the brightness changes it shows the value in the menu colour
+(full circle at 100 %).
 
 ## Logos and preview
 
