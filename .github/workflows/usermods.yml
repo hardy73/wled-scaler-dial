@@ -1,12 +1,8 @@
 name: Usermod CI
 
 on:
-  pull_request:
-    paths:
-      - usermods/**
-  push:
-    paths:
-      - usermods/**
+  # fork: only on manual request
+  workflow_dispatch:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true

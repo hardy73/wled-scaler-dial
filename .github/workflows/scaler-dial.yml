@@ -1,0 +1,54 @@
+name: Scaler Dial Build
+
+# Builds WLED with the scaler_dial usermod for the Nextion ONX2424G013 dial.
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build:
+    name: Build scaler_dial
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version-file: '.nvmrc'
+        cache: 'npm'
+    - run: npm ci
+    - name: Cache PlatformIO
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.platformio/.cache
+          ~/.buildcache
+        key: pio-scaler-dial-${{ hashFiles('platformio.ini', 'usermods/scaler_dial/**') }}
+        restore-keys: pio-scaler-dial-
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+        cache: 'pip'
+    - name: Install PlatformIO
+      run: pip install -r requirements.txt
+    - name: Use the dial build environment
+      run: cp usermods/scaler_dial/platformio_override.ini platformio_override.ini
+    - name: Build firmware
+      run: pio run -e scaler_dial
+    - name: Collect binaries
+      run: |
+        mkdir -p out
+        cp .pio/build/scaler_dial/firmware.bin out/scaler_dial_update.bin
+        cp .pio/build/scaler_dial/bootloader.bin out/ || true
+        cp .pio/build/scaler_dial/partitions.bin out/ || true
+        ls build_output/release/*.bin 2>/dev/null && cp build_output/release/*.bin out/ || true
+        cp usermods/scaler_dial/flash_readme.txt out/ || true
+    - uses: actions/upload-artifact@v4
+      with:
+        name: scaler-dial-firmware
+        path: out/

@@ -1,10 +1,8 @@
 name: WLED CI
 
 on:
-  push:
-    branches:
-      - '*'
-  pull_request:
+  # fork: full CI matrix only on manual request (see scaler-dial.yml for the dial build)
+  workflow_dispatch:
 
 jobs:
   wled_build:

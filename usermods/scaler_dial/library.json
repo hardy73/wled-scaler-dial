@@ -1,0 +1,7 @@
+{
+  "name": "scaler_dial",
+  "build": { "libArchive": false },
+  "dependencies": {
+    "lovyan03/LovyanGFX": "^1.2.7"
+  }
+}
