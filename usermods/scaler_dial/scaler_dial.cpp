@@ -26,7 +26,7 @@ namespace {
 using namespace scaler_dial;
 
 constexpr int MAX_SLOTS = 8;
-constexpr int NAME_MAX = 20;
+constexpr int SLOT_NAME_LEN = 20;
 constexpr int MAX_FX = 24;
 constexpr int FX_NAME_MAX = 15;
 constexpr int MAX_PRESET_LIST = 16;
@@ -148,7 +148,7 @@ class ScalerDialUsermod : public Usermod {
 
     // configuration received from the main controller
     uint8_t _slotCount = 2;
-    char _slotName[MAX_SLOTS][NAME_MAX + 1] = {};
+    char _slotName[MAX_SLOTS][SLOT_NAME_LEN + 1] = {};
     uint32_t _slotColor[MAX_SLOTS] = {0xE80018, 0x0078FF, 0x20D020, 0xFFA000, 0xA040FF, 0x00C0C0, 0xFF60A0, 0xFFFFFF};
     uint8_t _slotFont[MAX_SLOTS] = {};
     uint32_t _menuColor = 0xFFA500;
@@ -187,7 +187,7 @@ class ScalerDialUsermod : public Usermod {
     uint32_t _lastDraw = 0;
     uint8_t _presetCount = 0;
     uint8_t _presetId[MAX_PRESET_LIST] = {};
-    char _presetName[MAX_PRESET_LIST][NAME_MAX + 1] = {};
+    char _presetName[MAX_PRESET_LIST][SLOT_NAME_LEN + 1] = {};
 
     static const char _name[];
     static const char _enabledStr[];
@@ -472,7 +472,7 @@ class ScalerDialUsermod : public Usermod {
       int n = strlen(text), brk = -1;
       for (int i = 0; i < n; i++)
         if (text[i] == ' ' && (brk < 0 || abs(i - n / 2) < abs(brk - n / 2))) brk = i;
-      char l1[NAME_MAX + 1] = "", l2[NAME_MAX + 1] = "";
+      char l1[SLOT_NAME_LEN + 1] = "", l2[SLOT_NAME_LEN + 1] = "";
       if (brk > 0) { memcpy(l1, text, brk); l1[brk] = 0; strlcpy(l2, text + brk + 1, sizeof(l2)); }
       d.setTextDatum(middle_center);
       d.setTextColor(col);
