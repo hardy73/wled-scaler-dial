@@ -40,7 +40,7 @@ The control mode is chosen in the main controller's web UI (Dial tab):
 
 While the knob is held on the home screen the ring fills up from the top (mode 1: up to the menu; mode 2: first up to
 brightness, then a second time up to the menu; mode 3: up to the menu). In menus a 1 s hold goes back.
-The ring is closed in the slot colour; while the brightness changes it shows the value in the menu colour
+The ring is closed in the slot colour (over a logo only if "also with logo" is set); while the brightness changes it shows the value in the menu colour
 (full circle at 100 %).
 
 ## Logos and preview

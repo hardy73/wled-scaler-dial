@@ -167,6 +167,7 @@ class ScalerDialUsermod : public Usermod {
     uint8_t _slotFont[MAX_SLOTS] = {};
     uint32_t _menuColor = 0xFFA500;
     uint8_t _ringW = 12;
+    bool _ringLogo = true;   // ring also over a logo
     uint8_t _dispBright = 80;
     uint8_t _ctlMode = 0;   // 0: turn = brightness, press = slot, 1 s = menu | 1: turn + press = slot, 1 s = brightness, 5 s = menu
                             // 2: turn = slot directly, press toggles slot/brightness, 5 s = menu
@@ -316,6 +317,7 @@ class ScalerDialUsermod : public Usermod {
         _menuColor = parseHex(cfg[F("menu")] | "", _menuColor);
         int ring = cfg[F("ring")] | (int)_ringW;
         _ringW = constrain(ring, 0, 30);
+        _ringLogo = cfg[F("rl")] | true;
         int ctl = cfg[F("ctl")] | (int)_ctlMode;
         _ctlMode = constrain(ctl, 0, 2);
         int disp = cfg[F("disp")] | (int)_dispBright;
@@ -836,7 +838,7 @@ class ScalerDialUsermod : public Usermod {
       } else {
         bool logo = _canvasOk && loadLogo(_slot);
         if (logo) _logoSpr.pushSprite(&_canvas, 0, 0);   // logo first, ring and texts on top
-        if (_ringW) d.fillArc(CX, CY, RING_OUTER - _ringW, RING_OUTER, 0, 360, col);
+        if (_ringW && (!logo || _ringLogo)) d.fillArc(CX, CY, RING_OUTER - _ringW, RING_OUTER, 0, 360, col);
         if (!logo) drawSlotLabel(d, _slot);
         drawHoldRing(d, held);
       }
@@ -848,7 +850,7 @@ class ScalerDialUsermod : public Usermod {
       uint32_t col = slotColor(_selSlot);
       bool logo = _canvasOk && loadLogo(_selSlot);
       if (logo) _logoSpr.pushSprite(&_canvas, 0, 0);
-      if (_ringW) d.fillArc(CX, CY, RING_OUTER - _ringW, RING_OUTER, 0, 360, col);
+      if (_ringW && (!logo || _ringLogo)) d.fillArc(CX, CY, RING_OUTER - _ringW, RING_OUTER, 0, 360, col);
       drawSmall(d, "Programmplatz", 34 + _ringW / 2, _menuColor);
       if (!logo) drawSlotLabel(d, _selSlot);
       char pos[12];
