@@ -57,8 +57,7 @@ constexpr uint32_t MIN_DRAW_MS = 30;
 
 constexpr int CX = 120, CY = 120;
 constexpr int RING_OUTER = 116;
-constexpr float GAUGE_START = 135.0f;   // brightness gauge: 270 degrees, gap at the bottom
-constexpr float GAUGE_SPAN = 270.0f;
+constexpr int GAUGE_DEFAULT_W = 12;     // brightness gauge width when the ring is switched off
 
 constexpr uint32_t COL_BG = 0x000000;
 constexpr uint32_t COL_TEXT = 0xFFFFFF;
@@ -738,30 +737,42 @@ class ScalerDialUsermod : public Usermod {
       }
     }
 
+    // Arc from the top (12 o'clock) clockwise; LovyanGFX angles: 0 = 3 o'clock, clockwise
+    void arcFromTop(LovyanGFX& d, int r0, int r1, float span, uint32_t col) {
+      if (span <= 0) return;
+      if (span >= 359.9f) { d.fillArc(CX, CY, r0, r1, 0, 360, col); return; }
+      float end = 270.0f + span;
+      if (end <= 360.0f) d.fillArc(CX, CY, r0, r1, 270, end, col);
+      else { d.fillArc(CX, CY, r0, r1, 270, 360, col); d.fillArc(CX, CY, r0, r1, 0, end - 360.0f, col); }
+    }
+
+    // Home screen: closed ring in the slot colour; while the brightness is being changed the ring becomes
+    // a gauge in the menu colour (full circle at 100 %) with the value in the middle.
     void drawHome(LovyanGFX& d, uint32_t now) {
       uint32_t col = _on ? slotColor(_slot) : COL_DIM;
+      bool adjusting = _briOverlayUntil != 0;
       bool logo = _canvasOk && loadLogo(_slot);
       if (logo) _logoSpr.pushSprite(&_canvas, 0, 0);   // logo first, ring and texts on top
-      if (_ringW) {
-        d.fillArc(CX, CY, RING_OUTER - _ringW, RING_OUTER, GAUGE_START, GAUGE_START + GAUGE_SPAN, COL_TRACK);
-        float end = GAUGE_START + GAUGE_SPAN * _bri / 255.0f;
-        if (_bri > 0) d.fillArc(CX, CY, RING_OUTER - _ringW, RING_OUTER, GAUGE_START, end, col);
-      }
-      if (_briOverlayUntil) {
+      if (adjusting) {
+        int w = _ringW ? _ringW : GAUGE_DEFAULT_W;      // the gauge is shown even when the ring is off
+        d.fillArc(CX, CY, RING_OUTER - w, RING_OUTER, 0, 360, COL_TRACK);
+        arcFromTop(d, RING_OUTER - w, RING_OUTER, 360.0f * _bri / 255.0f, _menuColor);
+        if (logo) d.fillCircle(CX, CY, RING_OUTER - w - 6, COL_BG);
         char pct[8];
         snprintf(pct, sizeof(pct), "%d%%", (_bri * 100 + 127) / 255);
         d.setFont(&fonts::FreeSansBold24pt7b);
         d.setTextSize(1.5f);
         d.setTextDatum(middle_center);
-        d.setTextColor(col);
-        d.drawString(pct, CX, CY);
+        d.setTextColor(_menuColor);
+        d.drawString(pct, CX, CY - 4);
         d.setTextSize(1);
-        drawSmall(d, "Helligkeit", CY + 52, COL_DIM);
-      } else if (!logo) {
-        drawSlotLabel(d, _slot);
+        drawSmall(d, "Helligkeit", CY + 48, COL_DIM);
+      } else {
+        if (_ringW) d.fillArc(CX, CY, RING_OUTER - _ringW, RING_OUTER, 0, 360, col);
+        if (!logo) drawSlotLabel(d, _slot);
       }
       if (!linked(now)) drawSmall(d, "keine Verbindung", 206, COL_RED);
-      else if (!_on) drawSmall(d, "AUS", 206, COL_DIM);
+      else if (!_on && !adjusting) drawSmall(d, "AUS", 206, COL_DIM);
     }
 
     void drawSlotSelect(LovyanGFX& d) {
