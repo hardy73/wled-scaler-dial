@@ -47,7 +47,7 @@ constexpr int DISP_W = 240, DISP_H = 240;
 constexpr uint32_t LINK_TIMEOUT_MS = 5000;
 constexpr uint32_t PING_MS = 2000;
 constexpr uint32_t LONG_PRESS_MS = 1000;      // menu (control mode 0) and "back" in menus
-constexpr uint32_t BRI_HOLD_MS = 1500;        // control modes 1/2: release after 1.5 s = brightness
+constexpr uint32_t BRI_HOLD_MS = 1000;        // control mode 1: release after 1 s = brightness
 constexpr uint32_t MENU_HOLD_MS = 5000;       // control modes 1/2: hold 5 s = menu
 constexpr uint32_t HOLD_ANIM_MS = 250;        // the ring starts filling after this
 constexpr uint32_t BRI_MODE_TIMEOUT_MS = 3000;
@@ -168,7 +168,8 @@ class ScalerDialUsermod : public Usermod {
     uint32_t _menuColor = 0xFFA500;
     uint8_t _ringW = 12;
     uint8_t _dispBright = 80;
-    uint8_t _ctlMode = 0;   // 0: turn = brightness, press = slot | 1: turn + press = slot, 1.5 s = brightness, 5 s = menu | 2: turn = slot directly, 1.5 s / 5 s
+    uint8_t _ctlMode = 0;   // 0: turn = brightness, press = slot, 1 s = menu | 1: turn + press = slot, 1 s = brightness, 5 s = menu
+                            // 2: turn = slot directly, press toggles slot/brightness, 5 s = menu
     uint8_t _fxCount = 0;
     char _fxName[MAX_FX][FX_NAME_MAX + 1] = {};
     char _slotLogo[MAX_SLOTS][9] = {};
@@ -528,7 +529,7 @@ class ScalerDialUsermod : public Usermod {
       return det * _encDir;
     }
 
-    // twoStage (home screen in control modes 1/2): release after 1.5 s = Mid, holding 5 s = Long.
+    // twoStage (home screen in control modes 1/2): holding 5 s = Long, in mode 1 a release after 1 s = Mid.
     // Otherwise holding 1 s = Long. A press released within 0.5 s is a Click.
     Btn readButton(uint32_t now, bool twoStage) {
       bool r = digitalRead(KEY_PIN) == LOW;
@@ -542,7 +543,7 @@ class ScalerDialUsermod : public Usermod {
       if (!p && _btnWas && !_longFired) {
         uint32_t held = now - _btnDownAt;
         if (held <= CLICK_MAX_MS) ev = Btn::Click;
-        else if (twoStage && held >= BRI_HOLD_MS) ev = Btn::Mid;
+        else if (twoStage && _ctlMode == 1 && held >= BRI_HOLD_MS) ev = Btn::Mid;
       }
       _btnWas = p;
       return ev;
@@ -606,10 +607,13 @@ class ScalerDialUsermod : public Usermod {
               _selSlot = ((_slot - 1 + det) % _slotCount + _slotCount) % _slotCount + 1;
               go(Ui::SlotSelect, now);
             }
-          } else if (det != 0 && link && _slotCount > 0) {     // turning switches the slot directly
-            _slot = ((_slot - 1 + det) % _slotCount + _slotCount) % _slotCount + 1;
-            sendInt("slot", _slot);
-            _dirty = true;
+          } else {
+            if (det != 0 && link && _slotCount > 0) {          // turning switches the slot directly
+              _slot = ((_slot - 1 + det) % _slotCount + _slotCount) % _slotCount + 1;
+              sendInt("slot", _slot);
+              _dirty = true;
+            }
+            if (ev == Btn::Click) go(Ui::Bri, now);           // press toggles to brightness
           }
           if (ev == Btn::Mid) go(Ui::Bri, now);
           if (ev == Btn::Long) { _sel = 0; go(Ui::Menu, now); }
@@ -801,12 +805,14 @@ class ScalerDialUsermod : public Usermod {
     }
 
     // While the knob is held on the home screen the ring fills up from the top, like the old dial.
-    // Mode 0: one turn up to the menu (1 s). Modes 1/2: first turn up to brightness (1.5 s), then a second one up to the menu (5 s).
+    // Mode 0: one turn up to the menu (1 s). Mode 1: first up to brightness (1 s), then a second turn up to the menu (5 s).
+    // Mode 2: one turn up to the menu (5 s).
     void drawHoldRing(LovyanGFX& d, uint32_t held) {
       if (held < HOLD_ANIM_MS) return;
       int w = _ringW ? _ringW : GAUGE_DEFAULT_W;
-      if (_ctlMode == 0) {
-        arcFromTop(d, RING_OUTER - w, RING_OUTER, 360.0f * min(1.0f, (held - HOLD_ANIM_MS) / float(LONG_PRESS_MS - HOLD_ANIM_MS)), _menuColor);
+      if (_ctlMode != 1) {
+        uint32_t full = _ctlMode == 0 ? LONG_PRESS_MS : MENU_HOLD_MS;
+        arcFromTop(d, RING_OUTER - w, RING_OUTER, 360.0f * min(1.0f, (held - HOLD_ANIM_MS) / float(full - HOLD_ANIM_MS)), _menuColor);
         return;
       }
       if (held < BRI_HOLD_MS) {

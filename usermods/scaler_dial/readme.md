@@ -32,14 +32,14 @@ and uploads the binaries as the artifact `scaler-dial-firmware`.
 
 The control mode is chosen in the main controller's web UI (Dial tab):
 
-| Mode | Turn | Short press | Hold 1 s | Hold 1.5 s, release | Hold 5 s |
-| --- | --- | --- | --- | --- | --- |
-| 1 | master brightness | choose slot (turn, press) | menu | – | – |
-| 2 | choose slot, press to confirm | confirm | – | brightness (turn, press or 3 s) | menu |
-| 3 | switch slot directly | – | – | brightness (turn, press or 3 s) | menu |
+| Mode | Turn | Short press | Hold 1 s | Hold 5 s |
+| --- | --- | --- | --- | --- |
+| 1 | master brightness | choose slot (turn, press) | menu | – |
+| 2 | choose slot, press to confirm | confirm | release: brightness (turn; press or 3 s back) | menu |
+| 3 | switch slot directly | toggle slot / brightness (back after 3 s without turning) | – | menu |
 
-While the knob is held on the home screen the ring fills up from the top (mode 1: up to the menu; modes 2/3:
-first up to brightness, then a second time up to the menu). In menus a 1 s hold goes back.
+While the knob is held on the home screen the ring fills up from the top (mode 1: up to the menu; mode 2: first up to
+brightness, then a second time up to the menu; mode 3: up to the menu). In menus a 1 s hold goes back.
 The ring is closed in the slot colour; while the brightness changes it shows the value in the menu colour
 (full circle at 100 %).
 
