@@ -32,7 +32,7 @@ and uploads the binaries as the artifact `scaler-dial-firmware`.
 
 The control mode is chosen in the main controller's web UI (Dial tab):
 
-| Mode | Turn | Short press | Hold 1 s | Hold 5 s |
+| Mode | Turn | Short press | Hold 1 s | Hold 3 s |
 | --- | --- | --- | --- | --- |
 | 1 | master brightness | choose slot (turn, press) | menu | – |
 | 2 | choose slot, press to confirm | confirm | release: brightness (turn; press or 3 s back) | menu |
@@ -45,7 +45,7 @@ The ring is closed in the slot colour; while the brightness changes it shows the
 
 ## Logos and preview
 
-- Each program slot of the main controller can have a logo (PNG or JPG, 240x240, prepared in the main controller's
+- Each program slot of the main controller can have a logo (shown or hidden per slot) (PNG or JPG, 240x240, prepared in the main controller's
   web UI). The dial requests missing logos over USB and stores them as `/scl_<id>.img` in the WLED file system.
   A slot with a logo shows the logo instead of its name; the brightness ring is drawn on top.
 - On request of the main controller the dial sends a compressed screenshot of its display, which the main

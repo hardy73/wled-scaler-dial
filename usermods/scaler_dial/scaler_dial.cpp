@@ -48,7 +48,7 @@ constexpr uint32_t LINK_TIMEOUT_MS = 5000;
 constexpr uint32_t PING_MS = 2000;
 constexpr uint32_t LONG_PRESS_MS = 1000;      // menu (control mode 0) and "back" in menus
 constexpr uint32_t BRI_HOLD_MS = 1000;        // control mode 1: release after 1 s = brightness
-constexpr uint32_t MENU_HOLD_MS = 5000;       // control modes 1/2: hold 5 s = menu
+constexpr uint32_t MENU_HOLD_MS = 3000;       // control modes 1/2: hold 3 s = menu
 constexpr uint32_t HOLD_ANIM_MS = 250;        // the ring starts filling after this
 constexpr uint32_t BRI_MODE_TIMEOUT_MS = 3000;
 constexpr uint32_t CLICK_MAX_MS = 500;
@@ -173,6 +173,7 @@ class ScalerDialUsermod : public Usermod {
     uint8_t _fxCount = 0;
     char _fxName[MAX_FX][FX_NAME_MAX + 1] = {};
     char _slotLogo[MAX_SLOTS][9] = {};
+    bool _slotLogoOn[MAX_SLOTS] = {true, true, true, true, true, true, true, true};
     char _mainHost[33] = "";
     char _mainIp[16] = "";
 
@@ -307,6 +308,7 @@ class ScalerDialUsermod : public Usermod {
             const char* lg = s[F("lg")] | "";
             if (scaler_dial::validLogoId(lg)) strlcpy(_slotLogo[n], lg, sizeof(_slotLogo[n]));
             else _slotLogo[n][0] = 0;
+            _slotLogoOn[n] = s[F("lo")] | true;
             n++;
           }
           if (n > 0) _slotCount = n;
@@ -465,7 +467,7 @@ class ScalerDialUsermod : public Usermod {
 
     // decodes the logo of a slot into _logoSpr; returns true when it can be shown
     bool loadLogo(int slot) {
-      if (!_logoSprOk) return false;
+      if (!_logoSprOk || !_slotLogoOn[constrain(slot, 1, MAX_SLOTS) - 1]) return false;
       const char* id = _slotLogo[constrain(slot, 1, MAX_SLOTS) - 1];
       if (!id[0]) return false;
       if (strcmp(id, _logoShown) == 0) return _logoShownOk;
@@ -788,11 +790,10 @@ class ScalerDialUsermod : public Usermod {
     }
 
     // Brightness gauge in the menu colour (full circle at 100 %) with the value in the middle
-    void drawBriGauge(LovyanGFX& d, bool logo) {
+    void drawBriGauge(LovyanGFX& d) {
       int w = _ringW ? _ringW : GAUGE_DEFAULT_W;      // the gauge is shown even when the ring is off
       d.fillArc(CX, CY, RING_OUTER - w, RING_OUTER, 0, 360, COL_TRACK);
       arcFromTop(d, RING_OUTER - w, RING_OUTER, 360.0f * _bri / 255.0f, _menuColor);
-      if (logo) d.fillCircle(CX, CY, RING_OUTER - w - 6, COL_BG);
       char pct[8];
       snprintf(pct, sizeof(pct), "%d%%", (_bri * 100 + 127) / 255);
       d.setFont(&fonts::FreeSansBold24pt7b);
@@ -805,8 +806,8 @@ class ScalerDialUsermod : public Usermod {
     }
 
     // While the knob is held on the home screen the ring fills up from the top, like the old dial.
-    // Mode 0: one turn up to the menu (1 s). Mode 1: first up to brightness (1 s), then a second turn up to the menu (5 s).
-    // Mode 2: one turn up to the menu (5 s).
+    // Mode 0: one turn up to the menu (1 s). Mode 1: first up to brightness (1 s), then a second turn up to the menu (3 s).
+    // Mode 2: one turn up to the menu (3 s).
     void drawHoldRing(LovyanGFX& d, uint32_t held) {
       if (held < HOLD_ANIM_MS) return;
       int w = _ringW ? _ringW : GAUGE_DEFAULT_W;
@@ -829,12 +830,12 @@ class ScalerDialUsermod : public Usermod {
     void drawHome(LovyanGFX& d, uint32_t now) {
       uint32_t col = _on ? slotColor(_slot) : COL_DIM;
       bool adjusting = _briOverlayUntil != 0;
-      bool logo = _canvasOk && loadLogo(_slot);
-      if (logo) _logoSpr.pushSprite(&_canvas, 0, 0);   // logo first, ring and texts on top
       uint32_t held = heldMs(now);
       if (adjusting) {
-        drawBriGauge(d, logo);
+        drawBriGauge(d);                                  // on black, without the logo
       } else {
+        bool logo = _canvasOk && loadLogo(_slot);
+        if (logo) _logoSpr.pushSprite(&_canvas, 0, 0);   // logo first, ring and texts on top
         if (_ringW) d.fillArc(CX, CY, RING_OUTER - _ringW, RING_OUTER, 0, 360, col);
         if (!logo) drawSlotLabel(d, _slot);
         drawHoldRing(d, held);
@@ -917,12 +918,7 @@ class ScalerDialUsermod : public Usermod {
                    listCount(), _sel, _listKind == ListKind::FxColor);
           break;
         case Ui::Info: drawInfo(d, now); break;
-        case Ui::Bri: {
-          bool logo = _canvasOk && loadLogo(_slot);
-          if (logo) _logoSpr.pushSprite(&_canvas, 0, 0);
-          drawBriGauge(d, logo);
-          break;
-        }
+        case Ui::Bri: drawBriGauge(d); break;
       }
       if (_canvasOk) _canvas.pushSprite(0, 0);
       _dirty = false;
