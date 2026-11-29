@@ -645,7 +645,7 @@ class ScalerDialUsermod : public Usermod {
         _enabled = false;
         return;
       }
-      _doc = new DynamicJsonDocument(2048);
+      _doc = new DynamicJsonDocument(4096);   // cfg with 8 slots and the FX names needs about 1.5 KB
 
       pinMode(ENC_PIN_A, INPUT_PULLUP);
       pinMode(ENC_PIN_B, INPUT_PULLUP);
