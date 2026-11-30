@@ -2,13 +2,14 @@
 // Touch panel usermod for the OpenNextion ONX3248G035 (3.5") and ONX2432G028 (2.8"), built with -D SCALER_PANEL=35 / 28.
 // Same role as the dial: WLED runs on the panel and streams its pixels to the scaler main controller (DDP), and the
 // panel is the control unit of the main controller. The link (WLAN only), configuration, logos, screenshot and the
-// "scaler" JSON API come from scaler_link.h; this file adds the touch user interface in landscape orientation:
-//   Home     slot tiles (logo or name, colour bar), brightness slider, on/off button, status bar, menu button
+// "scaler" JSON API come from scaler_link.h; this file adds the touch user interface. The panel can be turned in
+// quarter turns (landscape, upright, ...); all screens are laid out for the current width and height:
+//   Home     slot tiles filling the screen (logo or name, colour bar), brightness slider, on/off button, status bar, menu
 //   Menu     tiles for the entries enabled in the main controller's web UI
 //   List     FX effects (FX 1 / FX 2) or WLED presets, scrolled by dragging
 //   Colors   10 FX colours
 //   Info     addresses, link, WLAN, WLED data
-//   Display  display brightness, dark / light design
+//   Display  display brightness, dark / light design, turn by 90 degrees clockwise
 // The screen dims after the time set in the web UI; the first touch only wakes it up.
 #ifdef SCALER_PANEL
 #include "scaler_link.h"
@@ -45,7 +46,7 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
   private:
     enum class Scr : uint8_t { Home, Menu, List, Colors, Info, Display };
     enum class ListKind : uint8_t { Fx1, Fx2, Preset };
-    enum class Drag : uint8_t { None, Pending, Bri, Disp, Scroll, Page };
+    enum class Drag : uint8_t { None, Pending, Bri, Disp, Scroll };
 
     // settings (usermod settings page)
     bool _invert = false;      // panel colour inversion
@@ -56,10 +57,10 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
     PanelLGFX _lcd;
     LGFX_Sprite _canvas{&_lcd};
     bool _lcdOk = false, _canvasOk = false, _i2cOk = false;
-    int W = 480, H = 320;      // landscape
+    int W = 480, H = 320;      // current screen size (depends on the rotation)
     float S = 1.0f;            // scale relative to the 3.5" layout
     uint8_t _appliedBl = 0;
-    bool _appliedRot = false;
+    uint8_t _appliedRot = 255;
     uint8_t _appliedTheme = 255;
 
     // battery
@@ -79,7 +80,6 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
     ListKind _listKind = ListKind::Fx1;
     int _colorCh = 0;
     int _scroll = 0, _scroll0 = 0;
-    int _page = 0, _pageDx = 0;
     uint32_t _scrSince = 0, _lastDraw = 0;
     bool _shownLinked = false;
     uint8_t _menu[MI_COUNT];
@@ -102,23 +102,41 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
     int sc(int v) const { return (int)(v * S + 0.5f); }
 
     // ---------------------------------------------------------------- layout (shared by drawing and touch)
+    bool portrait() const { return H > W; }
     int barH() const { return sc(30); }
     int pad() const { return sc(10); }
-    int cols() const { return W >= 480 ? 4 : 2; }
-    int rows() const { return 2; }
-    int perPage() const { return cols() * rows(); }
-    int pages() const { return max(1, (_slotCount + perPage() - 1) / perPage()); }
     Rect briRect() const { int bh = sc(52); return {pad(), H - pad() - bh, W - 3 * pad() - bh, bh}; }
     Rect powerRect() const { int bh = sc(52); return {W - pad() - bh, H - pad() - bh, bh, bh}; }
     Rect menuBtn() const { return {W - sc(80), 0, sc(80), barH() + sc(6)}; }
     Rect backBtn() const { return {0, 0, sc(120), barH() + sc(6)}; }
-    Rect tileRect(int k) const {   // k = index on the page
-      int top = barH() + sc(6), bottom = briRect().y - sc(16);
-      int c = cols(), r = rows(), g = sc(8);
-      int tw = (W - 2 * pad() - (c - 1) * g) / c, thh = (bottom - top - (r - 1) * g) / r;
-      return {pad() + (k % c) * (tw + g), top + (k / c) * (thh + g), tw, thh};
+
+    // Slot tiles fill the area between status bar and slider. The grid (columns x rows) is chosen for the largest
+    // tiles with a pleasant shape; tiles of an incomplete last row get wider so that the row is filled as well.
+    int _gridN = -1, _gridW = 0, _gridH = 0, _gridC = 1;
+    Rect tileArea() const { int top = barH() + sc(6); return {pad(), top, W - 2 * pad(), briRect().y - sc(10) - top}; }
+    int gridCols() {
+      int n = max(1, (int)_slotCount);
+      Rect a = tileArea();
+      if (n == _gridN && a.w == _gridW && a.h == _gridH) return _gridC;
+      int g = sc(8), best = 1;
+      float bestScore = -1;
+      for (int c = 1; c <= n; c++) {
+        int rws = (n + c - 1) / c;
+        float tw = (a.w - (c - 1) * g) / (float)c, th = (a.h - (rws - 1) * g) / (float)rws;
+        float score = min(tw, th * 1.4f);              // largest tile; wider than 1.4 x height does not count
+        if (score > bestScore + 0.5f) { bestScore = score; best = c; }
+      }
+      _gridN = n; _gridW = a.w; _gridH = a.h; _gridC = best;
+      return best;
     }
-    int menuCols() const { return W >= 480 ? 4 : 3; }
+    Rect tileRect(int k) {                             // k = 0-based slot index
+      int n = max(1, (int)_slotCount), c = gridCols(), rws = (n + c - 1) / c, g = sc(8);
+      Rect a = tileArea();
+      int row = k / c, inRow = (row == rws - 1) ? n - row * c : c, col = k % c;
+      int tw = (a.w - (inRow - 1) * g) / inRow, th = (a.h - (rws - 1) * g) / rws;
+      return {a.x + col * (tw + g), a.y + row * (th + g), tw, th};
+    }
+    int menuCols() const { return W >= 480 ? 4 : W >= 300 ? 3 : 2; }
     Rect menuRect(int i) const {
       int top = barH() + sc(14), c = menuCols(), g = sc(10);
       int rowsN = max(1, (_menuN + c - 1) / c);
@@ -126,7 +144,7 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       return {pad() + (i % c) * (tw + g), top + (i / c) * (thh + g), tw, thh};
     }
     int listRowH() const { return sc(44); }
-    int listCols() const { return 2; }
+    int listCols() const { return W >= 300 ? 2 : 1; }
     int listCount() const { return _listKind == ListKind::Preset ? _presetCount : _fxCount; }
     const char* listItem(int i) const { return _listKind == ListKind::Preset ? _presetName[i] : _fxName[i]; }
     int listCurrent() const {
@@ -136,7 +154,7 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       return -1;
     }
     Rect listRect(int i) const {
-      int top = barH() + sc(8), g = sc(6), cw = (W - 2 * pad() - g) / listCols();
+      int top = barH() + sc(8), g = sc(6), cw = (W - 2 * pad() - (listCols() - 1) * g) / listCols();
       return {pad() + (i % listCols()) * (cw + g), top + (i / listCols()) * (listRowH() + g) - _scroll, cw, listRowH()};
     }
     int listMaxScroll() const {
@@ -145,12 +163,16 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       return max(0, content - view);
     }
     Rect colorRect(int i) const {
-      int top = barH() + sc(20), c = 5, g = sc(10);
-      int tw = (W - 2 * pad() - (c - 1) * g) / c, thh = (H - top - pad() - g) / 2;
+      int c = portrait() ? 2 : 5, rws = (NUM_FX_COLORS + c - 1) / c, top = barH() + sc(16), g = sc(10);
+      int tw = (W - 2 * pad() - (c - 1) * g) / c, thh = (H - top - pad() - (rws - 1) * g) / rws;
       return {pad() + (i % c) * (tw + g), top + (i / c) * (thh + g), tw, thh};
     }
-    Rect dispSlider() const { return {pad() + sc(150), barH() + sc(40), W - 2 * pad() - sc(150), sc(44)}; }
-    Rect themeBtn(int t) const { int w = (W - 2 * pad() - sc(150) - sc(10)) / 2; return {pad() + sc(150) + t * (w + sc(10)), barH() + sc(120), w, sc(48)}; }
+    // Display page: rows with the label left of the control (landscape) or above it (upright)
+    int dispLabelW() const { return portrait() ? 0 : sc(150); }
+    int dispRowY(int i) const { return portrait() ? barH() + sc(48) + i * sc(96) : barH() + sc(34) + i * sc(74); }
+    Rect dispSlider() const { return {pad() + dispLabelW(), dispRowY(0), W - 2 * pad() - dispLabelW(), sc(44)}; }
+    Rect themeBtn(int t) const { int w = (W - 2 * pad() - dispLabelW() - sc(10)) / 2; return {pad() + dispLabelW() + t * (w + sc(10)), dispRowY(1), w, sc(48)}; }
+    Rect rotBtn() const { return {pad() + dispLabelW(), dispRowY(2), W - 2 * pad() - dispLabelW(), sc(48)}; }
 
     void go(Scr s, uint32_t now) {
       if (s == Scr::Menu) buildMenu();
@@ -179,8 +201,12 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       if (_touchFix & 4) { int t = rx; rx = ry * PANEL_W / PANEL_H; ry = t * PANEL_H / PANEL_W; }
       if (_touchFix & 1) rx = PANEL_W - 1 - rx;
       if (_touchFix & 2) ry = PANEL_H - 1 - ry;
-      if (!_rot) { x = ry; y = PANEL_W - 1 - rx; }   // rotation 1
-      else { x = PANEL_H - 1 - ry; y = rx; }        // rotation 3
+      switch ((1 + _rot) & 3) {                     // LovyanGFX rotation of the display, see setRotation()
+        case 0: x = rx; y = ry; break;
+        case 1: x = ry; y = PANEL_W - 1 - rx; break;
+        case 2: x = PANEL_W - 1 - rx; y = PANEL_H - 1 - ry; break;
+        default: x = PANEL_H - 1 - ry; y = rx; break;
+      }
       x = constrain(x, 0, W - 1);
       y = constrain(y, 0, H - 1);
       return true;
@@ -218,24 +244,15 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       if (_drag == Drag::Disp) { setDispFromX(x); return; }
       if (_drag == Drag::Pending && (abs(dx) > TAP_MOVE || abs(dy) > TAP_MOVE)) {
         if (_scr == Scr::List && abs(dy) >= abs(dx)) { _drag = Drag::Scroll; _scroll0 = _scroll; }
-        else if (_scr == Scr::Home && pages() > 1 && abs(dx) > abs(dy)) _drag = Drag::Page;
         else _drag = Drag::None;          // not a tap any more
       }
       if (_drag == Drag::Scroll) { _scroll = constrain(_scroll0 - dy, 0, listMaxScroll()); _dirty = true; }
-      if (_drag == Drag::Page) { _pageDx = dx; _dirty = true; }
     }
 
     void onRelease(int x, int y, uint32_t now) {
       Drag d = _drag;
       _drag = Drag::None;
       if (d == Drag::Disp) { sendInt("disp", _dispBright); return; }
-      if (d == Drag::Page) {
-        if (_pageDx < -sc(60)) _page = min(_page + 1, pages() - 1);
-        if (_pageDx > sc(60)) _page = max(_page - 1, 0);
-        _pageDx = 0;
-        _dirty = true;
-        return;
-      }
       if (d == Drag::Pending) onTap(x, y, now);
     }
 
@@ -246,11 +263,8 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
         case Scr::Home: {
           if (menuBtn().hit(x, y)) { go(Scr::Menu, now); return; }
           if (powerRect().hit(x, y) && link) { _on = !_on; sendOn(_on); _dirty = true; return; }
-          for (int k = 0; k < perPage(); k++) {
-            int slot = _page * perPage() + k + 1;
-            if (slot > _slotCount) break;
-            if (tileRect(k).hit(x, y) && link) { _slot = slot; sendInt("slot", slot); _dirty = true; return; }
-          }
+          for (int k = 0; k < _slotCount; k++)
+            if (tileRect(k).hit(x, y) && link) { _slot = k + 1; sendInt("slot", k + 1); _dirty = true; return; }
           break;
         }
         case Scr::Menu:
@@ -304,6 +318,7 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
           if (backBtn().hit(x, y)) { go(Scr::Menu, now); return; }
           for (int t = 0; t < 2; t++)
             if (themeBtn(t).hit(x, y) && _theme != t) { _theme = t; sendInt("theme", t); _dirty = true; }
+          if (rotBtn().hit(x, y)) { _rot = (_rot + 1) & 3; sendInt("rot", _rot); _dirty = true; }
           break;
       }
     }
@@ -381,8 +396,12 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       if (linked(now)) {
         snprintf(s, sizeof(s), "Scaler %s", _mainHost[0] ? _mainHost : "");
         text(d, s, pad(), y, t.dim, fSmall(), middle_left);
-        d.fillCircle(W / 2 - sc(60), y, sc(4), _ddp ? COL_GREEN : COL_RED);
-        text(d, _ddp ? "WLED-Daten" : "keine WLED-Daten", W / 2 - sc(50), y, t.dim, fSmall(), middle_left);
+        if (W >= 400) {
+          d.fillCircle(W / 2 - sc(60), y, sc(4), _ddp ? COL_GREEN : COL_RED);
+          text(d, _ddp ? "WLED-Daten" : "keine WLED-Daten", W / 2 - sc(50), y, t.dim, fSmall(), middle_left);
+        } else {
+          d.fillCircle(menuBtn().x - sc(_batPct >= 0 ? 64 : 8), y, sc(4), _ddp ? COL_GREEN : COL_RED);   // WLED data: dot only
+        }
       } else {
         const char* why = _wifiErr ? _wifiErr : !_pairCode.length() ? "Kopplungscode fehlt" : !WLED_CONNECTED ? "kein WLAN" : "suche Steuerung ...";
         text(d, why, pad(), y, COL_RED, fSmall(), middle_left);
@@ -417,34 +436,44 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       return true;
     }
 
+    // slot name in the largest font that fits the tile (one line); cut with ".." if even the smallest is too wide
+    void tileName(LovyanGFX& d, const char* nm, const Rect& r, uint32_t col, bool bold) {
+      static const lgfx::IFont* const BOLD[] = {&fonts::FreeSansBold9pt7b, &fonts::FreeSansBold12pt7b, &fonts::FreeSansBold18pt7b, &fonts::FreeSansBold24pt7b};
+      static const lgfx::IFont* const REG[] = {&fonts::FreeSans9pt7b, &fonts::FreeSans12pt7b, &fonts::FreeSans18pt7b, &fonts::FreeSans24pt7b};
+      const lgfx::IFont* const* F = bold ? BOLD : REG;
+      int maxW = r.w - sc(16), maxH = (r.h - sc(22)) * 6 / 10, cy = r.y + sc(14) + (r.h - sc(14)) / 2;
+      for (int i = 3; i >= 0; i--) {
+        d.setFont(F[i]);
+        d.setTextSize(1);
+        if ((d.textWidth(nm) <= maxW && d.fontHeight() <= maxH) || i == 0) { textFit(d, nm, r.x + r.w / 2, cy, maxW, col, F[i], middle_center); return; }
+      }
+    }
+
     void drawHome(LovyanGFX& d, uint32_t now) {
       const Theme& t = th();
       bool link = linked(now);
       drawStatus(d, now);
-      _page = constrain(_page, 0, pages() - 1);
-      for (int k = 0; k < perPage(); k++) {
-        int slot = _page * perPage() + k + 1;
-        if (slot > _slotCount) break;
+      for (int k = 0; k < _slotCount; k++) {
+        int slot = k + 1;
         Rect r = tileRect(k);
-        r.x += _pageDx;
         bool active = slot == _slot && link;
-        uint32_t col = _slotColor[slot - 1];
+        uint32_t col = _slotColor[k];
         int rad = sc(10);
         d.fillRoundRect(r.x, r.y, r.w, r.h, rad, t.card);
         if (active) { for (int b = 0; b < sc(3); b++) d.drawRoundRect(r.x + b, r.y + b, r.w - 2 * b, r.h - 2 * b, rad - b, col); }
         d.fillRoundRect(r.x + sc(8), r.y + sc(8), r.w - sc(16), sc(6), sc(3), col);
-        int nameY = r.y + r.h - sc(18);
-        int ts = min(r.w - sc(16), r.h - sc(50));
-        if (ts > sc(30) && thumb(slot, ts)) _thumb[slot - 1].pushSprite(&d, r.x + (r.w - ts) / 2, r.y + sc(20));
-        else nameY = r.y + r.h / 2 + sc(4);
-        const char* nm = _slotName[slot - 1];
+        const char* nm = _slotName[k];
         char num[6];
         if (!nm[0]) { snprintf(num, sizeof(num), "%d", slot); nm = num; }
-        textFit(d, nm, r.x + r.w / 2, nameY, r.w - sc(14), link ? t.text : t.dim, active ? fBold() : fSmall(), middle_center);
-      }
-      if (pages() > 1) {                      // page dots
-        int y = briRect().y - sc(8);
-        for (int p = 0; p < pages(); p++) d.fillCircle(W / 2 + (p * 2 - pages() + 1) * sc(8), y, sc(3), p == _page ? _menuColor : t.card2);
+        int inner = r.h - sc(22);                       // below the colour bar
+        int ts = min(tileRect(0).w - sc(16), inner - sc(30));   // same logo size on all tiles (first row is the narrowest)
+        if (ts > sc(30) && thumb(slot, ts)) {           // logo with the name below
+          int y0 = r.y + sc(18) + (inner - sc(26) - ts) / 2;
+          _thumb[k].pushSprite(&d, r.x + (r.w - ts) / 2, y0);
+          textFit(d, nm, r.x + r.w / 2, r.y + r.h - sc(16), r.w - sc(14), link ? t.text : t.dim, active ? fBold() : fSmall(), middle_center);
+        } else {                                        // name as large as the tile allows
+          tileName(d, nm, r, link ? t.text : t.dim, active);
+        }
       }
       // brightness slider and on/off
       Rect b = briRect();
@@ -546,32 +575,52 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
     void drawDisplay(LovyanGFX& d, uint32_t now) {
       const Theme& t = th();
       drawBar(d, "Display", true, now);
+      auto label = [&](const char* l, const Rect& r) {
+        if (portrait()) text(d, l, r.x, r.y - sc(14), t.dim, fSmall(), middle_left);
+        else text(d, l, pad() + sc(10), r.y + r.h / 2, t.dim, fSmall(), middle_left);
+      };
       Rect r = dispSlider();
-      text(d, "Helligkeit", pad() + sc(10), r.y + r.h / 2, t.dim, fSmall(), middle_left);
+      label("Helligkeit", r);
       d.fillRoundRect(r.x, r.y, r.w, r.h, r.h / 2, t.card);
       int fw = r.h + (r.w - r.h) * (_dispBright - 10) / 90;
       d.fillRoundRect(r.x, r.y, fw, r.h, r.h / 2, _menuColor);
-      char s[12];
+      char s[48];
       snprintf(s, sizeof(s), "%d %%", _dispBright);
       text(d, s, r.x + sc(18), r.y + r.h / 2 + sc(1), textOn(_menuColor), fSmall(), middle_left);
-      Rect b0 = themeBtn(0);
-      text(d, "Design", pad() + sc(10), b0.y + b0.h / 2, t.dim, fSmall(), middle_left);
+      label("Design", themeBtn(0));
       for (int k = 0; k < 2; k++) {
         Rect b = themeBtn(k);
         bool sel = _theme == k;
         d.fillRoundRect(b.x, b.y, b.w, b.h, sc(10), sel ? _menuColor : t.card);
         text(d, k ? "Hell" : "Dunkel", b.x + b.w / 2, b.y + b.h / 2 + sc(1), sel ? textOn(_menuColor) : t.text, fSmall());
       }
+      Rect rb = rotBtn();
+      label("Ausrichtung", rb);
+      d.fillRoundRect(rb.x, rb.y, rb.w, rb.h, sc(10), t.card);
+      snprintf(s, sizeof(s), "%d Grad  -  um 90 Grad drehen", _rot * 90);
+      textFit(d, s, rb.x + rb.w / 2, rb.y + rb.h / 2 + sc(1), rb.w - sc(12), t.text, fSmall(), middle_center);
       if (_dimSec) {
-        snprintf(s, sizeof(s), "%u s", _dimSec);
-        char l[48];
-        snprintf(l, sizeof(l), "Abdunkeln nach %s ohne Beruehrung", s);
-        text(d, l, W / 2, H - pad() - sc(14), t.dim, fSmall());
+        snprintf(s, sizeof(s), "Abdunkeln nach %u s ohne Beruehrung", _dimSec);
+        textFit(d, s, W / 2, H - pad() - sc(12), W - 2 * pad(), t.dim, fSmall(), middle_center);
       }
     }
 
+    // display rotation: panel quarter turns clockwise from landscape -> LovyanGFX rotation (1 = landscape)
+    void setRotation() {
+      _appliedRot = _rot;
+      _lcd.setRotation((1 + _rot) & 3);
+      W = _lcd.width();
+      H = _lcd.height();
+      S = min(W, H) / 320.0f;
+      if (_canvasOk) _canvas.deleteSprite();
+      _canvasOk = _canvas.createSprite(W, H) != nullptr;
+      _gridN = -1;
+      _scroll = 0;
+      _dirty = true;
+    }
+
     void applyDisplay() {
-      if (_rot != _appliedRot) { _appliedRot = _rot; _lcd.setRotation(_rot ? 3 : 1); _dirty = true; }
+      if (_rot != _appliedRot) setRotation();
       uint8_t bl = _dimmed ? DIM_LEVEL : (uint8_t)map(_dispBright, 10, 100, 20, 255);
       if (bl != _appliedBl) { _appliedBl = bl; _lcd.setBrightness(bl); }
     }
@@ -615,14 +664,9 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       _lcd.configure(_invert, _bgr);
       _lcdOk = _lcd.init();
       if (_lcdOk) {
-        _appliedRot = _rot;
-        _lcd.setRotation(_rot ? 3 : 1);
-        W = _lcd.width();
-        H = _lcd.height();
-        S = H / 320.0f;
         _canvas.setPsram(true);
         _canvas.setColorDepth(16);
-        _canvasOk = _canvas.createSprite(W, H) != nullptr;
+        setRotation();
         _logoSpr.setPsram(true);
         _logoSpr.setColorDepth(16);
         _logoSprOk = _logoSpr.createSprite(240, 240) != nullptr;
