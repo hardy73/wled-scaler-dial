@@ -113,7 +113,7 @@ class ScalerLinkUsermod : public Usermod {
     uint8_t _ctlMode = 0;   // 0: turn = brightness, press = slot, 1 s = menu | 1: turn + press = slot, 1 s = brightness, 5 s = menu
                             // 2: turn = slot directly, press toggles slot/brightness, 5 s = menu
     uint16_t _items = DI_DEFAULT;   // menu items enabled in the main controller's web UI
-    uint8_t _theme = 0;              // panel: 0 dark, 1 light, 2 dark subtle, 3 light subtle (grey tones only)
+    uint8_t _theme = 0;              // panel: 0 dark, 1 light
     bool _logoText = true;           // panel: slot name below the logo (off: logo as large as possible)
     uint8_t _rot = 0;                // panel: quarter turns clockwise from landscape (0..3)
     uint16_t _dimSec = 60;           // panel: seconds until dimming, 0 = never
@@ -359,7 +359,7 @@ class ScalerLinkUsermod : public Usermod {
         int ctl = cfg[F("ctl")] | (int)_ctlMode;
         _ctlMode = constrain(ctl, 0, 2);
         _items = cfg[F("items")] | (int)_items;
-        _theme = constrain((int)(cfg[F("theme")] | (int)_theme), 0, 3);
+        _theme = constrain((int)(cfg[F("theme")] | (int)_theme), 0, 1);
         _logoText = cfg[F("lt")] | true;
         if (cfg[F("rot")].is<bool>()) _rot = cfg[F("rot")].as<bool>() ? 2 : 0;
         else _rot = constrain((int)(cfg[F("rot")] | (int)_rot), 0, 3);

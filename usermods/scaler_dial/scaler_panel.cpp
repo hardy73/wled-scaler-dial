@@ -9,7 +9,7 @@
 //   List     FX effects (FX 1 / FX 2) or WLED presets, scrolled by dragging
 //   Colors   10 FX colours
 //   Info     addresses, link, WLAN, WLED data
-//   Display  display brightness, design (dark, light, dark subtle, light subtle), turn by 90 degrees clockwise
+//   Display  display brightness, dark / light design, turn by 90 degrees clockwise
 // The screen dims after the time set in the web UI; the first touch only wakes it up.
 #ifdef SCALER_PANEL
 #include "scaler_link.h"
@@ -26,16 +26,13 @@ constexpr uint32_t BAT_READ_MS = 5000;
 constexpr int TAP_MOVE = 12;           // more movement than this (px) is a drag, not a tap
 constexpr uint8_t DIM_LEVEL = 12;      // backlight while dimmed (0..255)
 
-// mono: "subtle" designs use only grey tones from black to white; accent replaces the menu colour, slot colours,
-// green and red (the colour choice page and logos keep their colours)
-struct Theme { uint32_t bg, card, card2, text, dim, line, accent; bool mono; };
-const Theme THEMES[4] = {
-  {0x0D0F13, 0x1B1F27, 0x2A2F39, 0xE9ECF1, 0x8D96A5, 0x272C35, 0, false},          // 0 dark
-  {0xEEF0F3, 0xFFFFFF, 0xDDE1E7, 0x15181D, 0x667080, 0xCDD2D9, 0, false},          // 1 light
-  {0x000000, 0x181818, 0x2C2C2C, 0xEEEEEE, 0x8C8C8C, 0x242424, 0xC8C8C8, true},    // 2 dark subtle
-  {0xF4F4F4, 0xFFFFFF, 0xDCDCDC, 0x111111, 0x707070, 0xCFCFCF, 0x3A3A3A, true},    // 3 light subtle
+struct Theme { uint32_t bg, card, card2, text, dim, line; };
+const Theme THEMES[2] = {
+  {0x0D0F13, 0x1B1F27, 0x2A2F39, 0xE9ECF1, 0x8D96A5, 0x272C35},   // 0 dark
+  {0xEEF0F3, 0xFFFFFF, 0xDDE1E7, 0x15181D, 0x667080, 0xCDD2D9},   // 1 light
 };
-const char* const THEME_NAMES[4] = {"Dunkel", "Hell", "Dunkel dezent", "Hell dezent"};
+const char* const THEME_NAMES[2] = {"Dunkel", "Hell"};
+constexpr uint32_t COL_YELLOW = 0xF2B632;
 constexpr uint32_t COL_RED = 0xEF5B5B, COL_GREEN = 0x35C26B;
 
 enum MenuItem { MI_ONOFF, MI_FX, MI_FXCOLOR, MI_FX2, MI_FX2COLOR, MI_PRESETS, MI_INFO, MI_DISPLAY, MI_COUNT };
@@ -106,11 +103,10 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
     LGFX_Sprite* shotCanvas() override { return _canvasOk ? &_canvas : nullptr; }
     bool usbLinkAllowed() const override { return false; }
 
-    const Theme& th() const { return THEMES[_theme & 3]; }
-    uint32_t acc() const { return th().mono ? th().accent : _menuColor; }                      // accent colour
-    uint32_t good(bool ok) const { return th().mono ? (ok ? th().text : th().dim) : (ok ? COL_GREEN : COL_RED); }
-    uint32_t warn() const { return th().mono ? th().text : COL_RED; }
-    uint32_t slotCol(int k, bool active) const { return th().mono ? (active ? th().text : th().dim) : _slotColor[k]; }
+    const Theme& th() const { return THEMES[_theme ? 1 : 0]; }
+    uint32_t acc() const { return _menuColor; }
+    uint32_t good(bool ok) const { return ok ? COL_GREEN : COL_RED; }
+    uint32_t warn() const { return COL_RED; }
     int sc(int v) const { return (int)(v * S + 0.5f); }
 
     // ---------------------------------------------------------------- layout (shared by drawing and touch)
@@ -184,13 +180,13 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
     int dispRowY(int i) const {          // 0 brightness, 1 design (two rows of buttons), 2 rotation
       int lab = portrait() ? sc(36) : sc(14), y = barH() + (portrait() ? sc(40) : sc(14));
       if (i >= 1) y += sc(44) + lab;
-      if (i >= 2) y += 2 * sc(42) + sc(8) + lab;
+      if (i >= 2) y += sc(44) + lab;
       return y;
     }
     Rect dispSlider() const { return {pad() + dispLabelW(), dispRowY(0), W - 2 * pad() - dispLabelW(), sc(44)}; }
     Rect themeBtn(int t) const {
       int w = (W - 2 * pad() - dispLabelW() - sc(10)) / 2;
-      return {pad() + dispLabelW() + (t & 1) * (w + sc(10)), dispRowY(1) + (t >> 1) * sc(50), w, sc(42)};
+      return {pad() + dispLabelW() + t * (w + sc(10)), dispRowY(1), w, sc(44)};
     }
     Rect rotBtn() const { return {pad() + dispLabelW(), dispRowY(2), W - 2 * pad() - dispLabelW(), sc(44)}; }
 
@@ -336,7 +332,7 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
           break;
         case Scr::Display:
           if (backBtn().hit(x, y)) { go(Scr::Menu, now); return; }
-          for (int t = 0; t < 4; t++)
+          for (int t = 0; t < 2; t++)
             if (themeBtn(t).hit(x, y) && _theme != t) { _theme = t; sendInt("theme", t); _dirty = true; }
           if (rotBtn().hit(x, y)) { _rot = (_rot + 1) & 3; sendInt("rot", _rot); _dirty = true; }
           break;
@@ -412,25 +408,11 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
     void drawStatus(LovyanGFX& d, uint32_t now) {
       const Theme& t = th();
       int y = barH() / 2 + sc(2);
-      char s[48];
-      if (linked(now)) {
-        snprintf(s, sizeof(s), "Scaler %s", _mainHost[0] ? _mainHost : "");
-        text(d, s, pad(), y, t.dim, fSmall(), middle_left);
-        if (W >= 400) {
-          d.fillCircle(W / 2 - sc(60), y, sc(4), good(_ddp));
-          text(d, _ddp ? "WLED-Daten" : "keine WLED-Daten", W / 2 - sc(50), y, t.dim, fSmall(), middle_left);
-        } else {
-          d.fillCircle(menuBtn().x - sc(_batPct >= 0 ? 64 : 8), y, sc(4), good(_ddp));   // WLED data: dot only
-        }
-      } else {
-        const char* why = _wifiErr ? _wifiErr : !_pairCode.length() ? "Kopplungscode fehlt" : !WLED_CONNECTED ? "kein WLAN" : "suche Steuerung ...";
-        text(d, why, pad(), y, warn(), fSmall(), middle_left);
-      }
+      // connection dot: green = connected and WLED data arrive, yellow = connected without WLED data, red = no connection
+      // (the reason is shown on the Info page)
+      bool link = linked(now);
+      d.fillCircle(pad() + sc(6), y, sc(6), !link ? COL_RED : _ddp ? COL_GREEN : COL_YELLOW);
       int x = menuBtn().x;
-      if (_batPct >= 0) {
-        snprintf(s, sizeof(s), "%s%d%%", _charging ? "+" : "", _batPct);
-        text(d, s, x - sc(8), y, _batPct < 15 && !_charging ? warn() : t.dim, fSmall(), middle_right);
-      }
       int mx = x + sc(40), mw = sc(22);   // menu icon: three lines
       for (int i = -1; i <= 1; i++) d.fillRoundRect(mx - mw / 2, y + i * sc(7) - sc(1), mw, sc(3), sc(1), t.text);
     }
@@ -476,7 +458,7 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
         int slot = k + 1;
         Rect r = tileRect(k);
         bool active = slot == _slot && link;
-        uint32_t col = slotCol(k, active);
+        uint32_t col = _slotColor[k];
         int rad = sc(10);
         d.fillRoundRect(r.x, r.y, r.w, r.h, rad, t.card);
         if (active) { for (int b = 0; b < sc(3); b++) d.drawRoundRect(r.x + b, r.y + b, r.w - 2 * b, r.h - 2 * b, rad - b, col); }
@@ -522,8 +504,8 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
         d.fillRoundRect(r.x, r.y, r.w, r.h, sc(10), t.card);
         int it = _menu[i];
         uint32_t mark = acc();
-        if (it == MI_FXCOLOR && !t.mono) mark = _fxColor;
-        if (it == MI_FX2COLOR && !t.mono) mark = _fx2Color;
+        if (it == MI_FXCOLOR) mark = _fxColor;
+        if (it == MI_FX2COLOR) mark = _fx2Color;
         if (it == MI_ONOFF) mark = good(_on);
         d.fillCircle(r.x + r.w / 2, r.y + r.h / 2 - sc(14), sc(8), mark);
         textFit(d, MENU_NAMES[it], r.x + r.w / 2, r.y + r.h / 2 + sc(16), r.w - sc(10), t.text, fSmall(), middle_center);
@@ -583,7 +565,7 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
         snprintf(v, sizeof(v), "%s  %s  per WLAN", _mainIp[0] ? _mainIp : "-", _mainHost);
         row("Steuerung", v, t.text);
       } else {
-        row("Steuerung", _wifiErr ? _wifiErr : "keine Verbindung", warn());
+        row("Steuerung", _wifiErr ? _wifiErr : !_pairCode.length() ? "Kopplungscode fehlt" : !WLED_CONNECTED ? "kein WLAN" : "suche Steuerung ...", warn());
       }
       if (WLED_CONNECTED) { snprintf(v, sizeof(v), "%s  %d dBm", WiFi.SSID().c_str(), WiFi.RSSI()); row("WLAN", v, t.text); }
       else row("WLAN", "nicht verbunden", warn());
@@ -608,8 +590,8 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       char s[48];
       snprintf(s, sizeof(s), "%d %%", _dispBright);
       text(d, s, r.x + sc(18), r.y + r.h / 2 + sc(1), textOn(acc()), fSmall(), middle_left);
-      { Rect l = themeBtn(0); if (!portrait()) l.h = sc(92); label("Design", l); }
-      for (int k = 0; k < 4; k++) {
+      label("Design", themeBtn(0));
+      for (int k = 0; k < 2; k++) {
         Rect b = themeBtn(k);
         bool sel = _theme == k;
         d.fillRoundRect(b.x, b.y, b.w, b.h, sc(10), sel ? acc() : t.card);
