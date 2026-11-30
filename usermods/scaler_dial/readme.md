@@ -7,6 +7,9 @@ WLED usermod for the round Nextion ONX2424G013 dial when it is used as the contr
   WLED LED output of type **DDP RGB (network)**.
 - The dial is plugged into the main controller with its USB-C cable. The main controller is USB host,
   powers the dial and exchanges control messages with this usermod (one JSON object per line).
+- Alternatively the dial links over WLAN (needs its own 5 V supply): the main controller announces itself
+  every 2 s by UDP broadcast on port 4050, the dial connects by TCP to port 4050 and logs in with the pairing
+  code shown in the main controller's web UI (System → Dial per WLAN). When USB is connected, USB is used.
 - Display and knob show the active program slot of the main controller and control its master brightness.
 
 ## Build
@@ -63,5 +66,8 @@ or stored in a preset (API command field). The dial forwards them to the main co
 | `enabled` | usermod on/off |
 | `encDir` | `1` or `-1` to reverse the knob |
 | `encCounts` | `4` (default) or `2` counts per detent |
+| `wifiLink` | link over WLAN when USB is not connected (default on) |
+| `controller` | host name or IP of the main controller (default `scaler`) |
+| `pairCode` | pairing code from the main controller's web UI; empty = no WLAN link |
 
 AI-assisted: this usermod was written with the help of an AI system (Claude).

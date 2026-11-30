@@ -5,8 +5,11 @@
 // "DDP RGB (network)" LED output (configured in the WLED LED settings, no code needed).
 // This usermod adds:
 //  - the dial display and knob: program slot, master brightness, short menu
-//  - a line based JSON link over the dial's USB port (USB-Serial-JTAG) to the main controller,
-//    which acts as USB host and powers the dial
+//  - a line based JSON link to the main controller, either over the dial's USB port (USB-Serial-JTAG,
+//    the main controller is USB host and powers the dial) or over WLAN (TCP port 4050). USB has priority.
+//    WLAN: the main controller broadcasts {"scaler":{"host":"scaler","port":4050}} every 2 s on UDP port 4050;
+//    the dial connects to the sender whose host matches the configured name (or to a configured IP)
+//    and logs in with the pairing code: {"hello":{...,"key":"1234"}}. Wrong code: {"err":"key"}.
 //  - "scaler":{"slot":n,"bri":v,"on":b} in the WLED JSON API and in presets, forwarded to the main controller
 //
 // Link protocol (one JSON object per line, '\n' terminated):
@@ -25,6 +28,9 @@
 #include "dial_codec.h"
 #include "soc/gpio_reg.h"
 #include <math.h>
+#include <AsyncTCP.h>
+#include <WiFiUdp.h>
+#include "freertos/stream_buffer.h"
 
 namespace {
 
@@ -156,6 +162,25 @@ class ScalerDialUsermod : public Usermod {
     size_t _rxLen = 0;
     bool _rxOverflow = false;
     uint32_t _lastRx = 0, _lastTx = 0;
+    // link over WLAN
+    enum : uint8_t { VIA_NONE = 0, VIA_USB = 1, VIA_WIFI = 2 };
+    uint8_t _via = VIA_NONE;
+    uint32_t _usbLastRx = 0, _tcpLastRx = 0;
+    bool _wifiLink = true;                 // config: WLAN link allowed
+    String _cfgHost = "scaler";            // config: name (or IP) of the main controller
+    String _pairCode = "";                 // config: pairing code shown in the main controller's web UI
+    AsyncClient* _tcp = nullptr;
+    volatile bool _tcpUp = false, _tcpBusy = false;
+    StreamBufferHandle_t _tcpRxSb = nullptr;
+    char _rx2[RX_BUF];
+    size_t _rx2Len = 0;
+    bool _rx2Overflow = false;
+    WiFiUDP _udp;
+    bool _udpOn = false;
+    IPAddress _mainAddr;
+    uint16_t _mainPort = 4050;
+    uint32_t _tcpTryAt = 0, _tcpBackoff = 3000;
+    const char* _wifiErr = nullptr;        // shown on the display
     bool _haveCfg = false;
     bool _shownLinked = false;
     DynamicJsonDocument* _doc = nullptr;
@@ -234,18 +259,29 @@ class ScalerDialUsermod : public Usermod {
     static const char _encCountsStr[];
 
     // ---------------------------------------------------------------- link
-    bool linked(uint32_t now) const { return _lastRx != 0 && now - _lastRx < LINK_TIMEOUT_MS; }
+    bool linked(uint32_t now) const { return _via != VIA_NONE && _lastRx != 0 && now - _lastRx < LINK_TIMEOUT_MS; }
 
+    bool tcpSend(const char* line) {
+      if (!_tcp || !_tcpUp) return false;
+      size_t n = strlen(line);
+      if (_tcp->space() < n + 1) return false;      // full: the stop-and-wait transfers retry later
+      _tcp->add(line, n);
+      _tcp->add("\n", 1);
+      return _tcp->send();
+    }
+
+    // line to the main controller over the active link; while not linked, to both (hello)
     void sendLine(const char* line) {
-      Serial.print(line);
-      Serial.print('\n');
+      if (_via != VIA_WIFI) { Serial.print(line); Serial.print('\n'); }
+      if (_via != VIA_USB) tcpSend(line);
       _lastTx = millis();
     }
 
     void sendHello() {
-      char buf[128];
+      char buf[160];
       IPAddress ip = WLEDNetwork.localIP();
-      snprintf(buf, sizeof(buf), "{\"hello\":{\"fw\":\"1\",\"ip\":\"%u.%u.%u.%u\",\"host\":\"%s\"}}", ip[0], ip[1], ip[2], ip[3], cmDNS);
+      snprintf(buf, sizeof(buf), "{\"hello\":{\"fw\":\"1\",\"ip\":\"%u.%u.%u.%u\",\"host\":\"%s\",\"key\":\"%s\"}}",
+               ip[0], ip[1], ip[2], ip[3], cmDNS, _pairCode.c_str());
       sendLine(buf);
     }
 
@@ -269,30 +305,120 @@ class ScalerDialUsermod : public Usermod {
       sendLine(buf);
     }
 
+    void feedChar(int c, char* buf, size_t& len, bool& overflow, uint32_t now, uint8_t via) {
+      if (c == '\n' || c == '\r') {
+        if (len > 0 && !overflow) {
+          buf[len] = 0;
+          handleLine(buf, now, via);
+        }
+        len = 0;
+        overflow = false;
+        return;
+      }
+      if (len < RX_BUF - 1) buf[len++] = (char)c;
+      else overflow = true;   // line too long: dropped as a whole
+    }
+
     void readLink(uint32_t now) {
       while (Serial.available() > 0) {
         int c = Serial.read();
         if (c < 0) break;
-        if (c == '\n' || c == '\r') {
-          if (_rxLen > 0 && !_rxOverflow) {
-            _rx[_rxLen] = 0;
-            handleLine(_rx, now);
-          }
-          _rxLen = 0;
-          _rxOverflow = false;
-          continue;
-        }
-        if (_rxLen < RX_BUF - 1) _rx[_rxLen++] = (char)c;
-        else _rxOverflow = true;   // line too long: dropped as a whole
+        feedChar(c, _rx, _rxLen, _rxOverflow, now, VIA_USB);
+      }
+      if (_tcpRxSb) {
+        uint8_t b[128];
+        size_t n;
+        while ((n = xStreamBufferReceive(_tcpRxSb, b, sizeof(b), 0)) > 0)
+          for (size_t i = 0; i < n; i++) feedChar(b[i], _rx2, _rx2Len, _rx2Overflow, now, VIA_WIFI);
       }
     }
 
-    void handleLine(const char* line, uint32_t now) {
+    // ---------------------------------------------------------------- link over WLAN
+    void tcpClose() {
+      if (_tcp) _tcp->close(true);
+      _tcpUp = false;
+    }
+
+    void wifiLink(uint32_t now) {
+      bool usbActive = _usbLastRx != 0 && now - _usbLastRx < LINK_TIMEOUT_MS;
+      bool want = _enabled && _wifiLink && _pairCode.length() > 0 && WLED_CONNECTED && !usbActive;
+      if (!want) {
+        if (_tcpUp || _tcpBusy) tcpClose();
+        return;
+      }
+      // find the main controller: fixed IP, or the UDP beacon of the controller with the configured name
+      IPAddress fixed;
+      if (fixed.fromString(_cfgHost)) { _mainAddr = fixed; _mainPort = 4050; }
+      if (!_udpOn) _udpOn = _udp.begin(4050);
+      int sz = _udpOn ? _udp.parsePacket() : 0;
+      if (sz > 0 && sz < 160) {
+        char b[160];
+        int n = _udp.read(b, sizeof(b) - 1);
+        b[n > 0 ? n : 0] = 0;
+        StaticJsonDocument<192> d;
+        if (!deserializeJson(d, b)) {
+          const char* h = d[F("scaler")][F("host")] | "";
+          if (_cfgHost.equalsIgnoreCase(h) || _cfgHost.equalsIgnoreCase(String(h) + ".local")) {
+            _mainAddr = _udp.remoteIP();
+            _mainPort = d[F("scaler")][F("port")] | 4050;
+          }
+        }
+      } else if (sz > 0) _udp.flush();
+      if (_tcpUp || _tcpBusy || (uint32_t)_mainAddr == 0 || now - _tcpTryAt < _tcpBackoff) return;
+      _tcpTryAt = now;
+      if (!_tcp) {
+        _tcp = new AsyncClient();
+        _tcp->setNoDelay(true);
+        _tcp->onConnect([](void* arg, AsyncClient*) {
+          auto* self = (ScalerDialUsermod*)arg;
+          self->_tcpUp = true; self->_tcpBusy = false; self->_tcpBackoff = 3000;
+        }, this);
+        _tcp->onDisconnect([](void* arg, AsyncClient*) { auto* self = (ScalerDialUsermod*)arg; self->_tcpUp = false; self->_tcpBusy = false; }, this);
+        _tcp->onError([](void* arg, AsyncClient*, int8_t) { auto* self = (ScalerDialUsermod*)arg; self->_tcpUp = false; self->_tcpBusy = false; }, this);
+        _tcp->onData([](void* arg, AsyncClient*, void* data, size_t len) {
+          auto* self = (ScalerDialUsermod*)arg;
+          if (self->_tcpRxSb) xStreamBufferSend(self->_tcpRxSb, data, len, 0);   // full: dropped, transfers retry
+        }, this);
+      }
+      _rx2Len = 0;
+      _rx2Overflow = false;
+      if (_tcpRxSb) xStreamBufferReset(_tcpRxSb);
+      _tcpBusy = _tcp->connect(_mainAddr, _mainPort);
+    }
+
+    void updateVia(uint32_t now) {
+      bool usb = _usbLastRx != 0 && now - _usbLastRx < LINK_TIMEOUT_MS;
+      bool wifi = _tcpUp && _tcpLastRx != 0 && now - _tcpLastRx < LINK_TIMEOUT_MS;
+      uint8_t v = usb ? VIA_USB : wifi ? VIA_WIFI : VIA_NONE;
+      if (v != _via) {
+        _via = v;
+        _haveCfg = false;    // new link: ask for the configuration again
+        _dirty = true;
+      }
+    }
+
+    void handleLine(const char* line, uint32_t now, uint8_t via) {
       if (line[0] != '{' || !_doc) return;
       _doc->clear();
       if (deserializeJson(*_doc, line)) return;
       JsonObject root = _doc->as<JsonObject>();
       if (root.isNull()) return;
+      if (via == VIA_WIFI) {
+        const char* err = root[F("err")] | "";
+        if (err[0]) {          // refused by the main controller: wait before trying again
+          _wifiErr = strcmp(err, "key") == 0 ? "Kopplungscode falsch" : "WLAN am Controller aus";
+          _tcpBackoff = 30000;
+          tcpClose();
+          _dirty = true;
+          return;
+        }
+        _wifiErr = nullptr;
+        _tcpLastRx = now;
+      } else {
+        _usbLastRx = now;
+      }
+      updateVia(now);
+      if (via != _via) return;   // the other link is active
       _lastRx = now;
 
       JsonObject cfg = root[F("cfg")];
@@ -842,7 +968,7 @@ class ScalerDialUsermod : public Usermod {
         if (!logo) drawSlotLabel(d, _slot);
         drawHoldRing(d, held);
       }
-      if (!linked(now)) drawSmall(d, "keine Verbindung", 206, COL_RED);
+      if (!linked(now)) drawSmall(d, _wifiErr ? _wifiErr : "keine Verbindung", 206, COL_RED);
       else if (!_on && !adjusting && held < BRI_HOLD_MS) drawSmall(d, "AUS", 206, COL_DIM);
     }
 
@@ -892,7 +1018,7 @@ class ScalerDialUsermod : public Usermod {
       snprintf(line, sizeof(line), "%s.local", cmDNS);
       drawSmall(d, line, 94, COL_DIM);
       if (linked(now)) {
-        snprintf(line, sizeof(line), "Scaler: %s", _mainIp[0] ? _mainIp : "-");
+        snprintf(line, sizeof(line), "Scaler: %s (%s)", _mainIp[0] ? _mainIp : "-", _via == VIA_USB ? "USB" : "WLAN");
         drawSmall(d, line, 128, COL_TEXT);
         if (_mainHost[0]) {
           snprintf(line, sizeof(line), "%s.local", _mainHost);
@@ -901,6 +1027,8 @@ class ScalerDialUsermod : public Usermod {
         drawSmall(d, _ddp ? "WLED-Daten kommen an" : "keine WLED-Daten", 182, _ddp ? 0x20D020 : COL_RED);
       } else {
         drawSmall(d, "Scaler: keine Verbindung", 128, COL_RED);
+        if (_wifiErr) drawSmall(d, _wifiErr, 150, COL_RED);
+        else if (!_pairCode.length()) drawSmall(d, "WLAN: Kopplungscode fehlt", 150, COL_DIM);
       }
       drawSmall(d, "Druecken = zurueck", 214, COL_DIM, &fonts::Font0);
     }
@@ -940,7 +1068,8 @@ class ScalerDialUsermod : public Usermod {
         _enabled = false;
         return;
       }
-      _doc = new DynamicJsonDocument(4096);   // cfg with 8 slots and the FX names needs about 1.5 KB
+      _doc = new DynamicJsonDocument(4096);
+      _tcpRxSb = xStreamBufferCreate(8192, 1);   // cfg with 8 slots and the FX names needs about 1.5 KB
 
       pinMode(ENC_PIN_A, INPUT_PULLUP);
       pinMode(ENC_PIN_B, INPUT_PULLUP);
@@ -970,6 +1099,8 @@ class ScalerDialUsermod : public Usermod {
       if (!_enabled) return;
       uint32_t now = millis();
       readLink(now);
+      wifiLink(now);
+      updateVia(now);
 
       if (_pendSlot >= 1) { _slot = _pendSlot; sendInt("slot", _pendSlot); _pendSlot = -1; _dirty = true; }
       if (_pendBri >= 0) { _bri = _pendBri; sendInt("bri", _pendBri); _pendBri = -1; _dirty = true; }
@@ -1017,9 +1148,10 @@ class ScalerDialUsermod : public Usermod {
       if (!_enabled) { arr.add(F("aus")); return; }
       if (linked(now)) {
         arr.add(_mainIp[0] ? _mainIp : "verbunden");
+        arr.add(_via == VIA_USB ? F(" per USB") : F(" per WLAN"));
         arr.add(_ddp ? F(" (WLED-Daten ok)") : F(" (keine WLED-Daten)"));
       } else {
-        arr.add(F("nicht verbunden"));
+        arr.add(_wifiErr ? _wifiErr : "nicht verbunden");
       }
     }
 
@@ -1028,6 +1160,9 @@ class ScalerDialUsermod : public Usermod {
       top[FPSTR(_enabledStr)] = _enabled;
       top[FPSTR(_encDirStr)] = _encDir;
       top[FPSTR(_encCountsStr)] = _encCounts;
+      top[F("wifiLink")] = _wifiLink;
+      top[F("controller")] = _cfgHost;
+      top[F("pairCode")] = _pairCode;
     }
 
     bool readFromConfig(JsonObject& root) override {
@@ -1040,12 +1175,24 @@ class ScalerDialUsermod : public Usermod {
       configComplete &= getJsonValue(top[FPSTR(_encCountsStr)], counts, 4);
       _encDir = dir < 0 ? -1 : 1;
       _encCounts = (counts == 2) ? 2 : 4;
+      configComplete &= getJsonValue(top[F("wifiLink")], _wifiLink, true);
+      configComplete &= getJsonValue(top[F("controller")], _cfgHost, String("scaler"));
+      configComplete &= getJsonValue(top[F("pairCode")], _pairCode, String(""));
+      _cfgHost.trim();
+      _pairCode.trim();
+      if (!_cfgHost.length()) _cfgHost = "scaler";
+      _wifiErr = nullptr;
+      _tcpBackoff = 3000;
+      if (_tcpUp || _tcpBusy) tcpClose();     // reconnect with the new settings
       return configComplete;
     }
 
     void appendConfigData(Print& settingsScript) override {
       settingsScript.print(F("addInfo('ScalerDial:encDir',1,'1 or -1 (reverse knob)');"));
       settingsScript.print(F("addInfo('ScalerDial:encCounts',1,'2 or 4 counts per detent');"));
+      settingsScript.print(F("addInfo('ScalerDial:wifiLink',1,'link over WLAN when USB is not connected');"));
+      settingsScript.print(F("addInfo('ScalerDial:controller',1,'name or IP of the main controller');"));
+      settingsScript.print(F("addInfo('ScalerDial:pairCode',1,'pairing code from the main controller web UI (System)');"));
     }
 };
 
