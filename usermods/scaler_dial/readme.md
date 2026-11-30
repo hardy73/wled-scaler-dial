@@ -80,14 +80,27 @@ Configure them in WLED: *Config → LED Preferences → add output*, type WS281x
 
 | Unit | Connector | GPIO (output 1 / 2) |
 | --- | --- | --- |
-| Dial ONX2424G013 | 2x4 pin header (5 V, GND, IO) | GPIO10 / GPIO11 (GPIO17 / GPIO18 also free) |
+| Dial ONX2424G013 | J4, 2x4 pin header 2.54 mm | GPIO10 (pin 6) / GPIO11 (pin 5), GND pin 7 |
 | Panel ONX3248G035 / ONX2432G028 | Grove UART1 connector (5 V, GND, IO13, IO12) | GPIO13 / GPIO12 |
 
+Dial header J4 (ONX2424G013 schematic V1.0, 2025-11-11, page 4). Every IO has a 2.2 ohm series resistor and an
+ESD diode on the board.
+
+| Pin | Signal | Pin | Signal |
+| --- | --- | --- | --- |
+| 1 | USB D+ (GPIO20) – do not use | 2 | GPIO18 |
+| 3 | USB D- (GPIO19) – do not use | 4 | GPIO17 |
+| 5 | GPIO11 | 6 | GPIO10 |
+| 7 | GND | 8 | VCC_SYS (5 V after the input diode) |
+
+- GPIO17 / GPIO18 (pins 4 / 2) can be used as third and fourth output.
 - The GPIOs have 3.3 V levels. Most WS2812B strips work with short wires; a level shifter (e.g. 74AHCT125 at 5 V)
   is recommended for reliable operation.
-- Supply the LEDs separately with 5 V (the pin header / Grove connector cannot carry LED currents) and connect
-  GND of the LED supply with GND of the unit.
-- Check the pin order of the dial's pin header in the ONX2424G013 schematic (Nextion wiki) before wiring.
+- Supply the LEDs separately with 5 V and connect GND of the LED supply with GND of the unit. Do not draw LED
+  current from pin 8 / the Grove 5 V pin; pin 8 can however power the dial from the LED supply (it feeds the 3.3 V
+  regulator behind the USB input diode).
+- The 4-pin 1.25 mm connector J5 (VCC_SYS, TX0 = GPIO43, RX0 = GPIO44, GND) is not recommended for LEDs: the ROM
+  boot log is sent on TX0 and makes the LEDs flicker at power-up.
 - On the panels GPIO12/13 are the Grove UART1 pins; they are free because the panels use only the WLAN link.
 
 ## Logos and preview
