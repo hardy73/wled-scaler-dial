@@ -11,6 +11,8 @@
 //   Info     addresses, link, WLAN, WLED data
 //   Display  display brightness, dark / light design, turn by 90 degrees clockwise
 // The screen dims after the time set in the web UI; the first touch only wakes it up.
+// Standalone (no main controller, WLED drives LEDs on the panel's own outputs): the home tiles are the WLED presets,
+// the slider sets the WLED brightness and the button switches WLED on and off.
 #ifdef SCALER_PANEL
 #include "scaler_link.h"
 #include "panel_display.h"
@@ -86,6 +88,7 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
     int _scroll = 0, _scroll0 = 0;
     uint32_t _scrSince = 0, _lastDraw = 0;
     bool _shownLinked = false;
+    bool _solo = false;        // standalone: home screen controls WLED itself
     uint8_t _menu[MI_COUNT];
     int _menuN = 0;
 
@@ -122,8 +125,9 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
     // tiles with a pleasant shape; tiles of an incomplete last row get wider so that the row is filled as well.
     int _gridN = -1, _gridW = 0, _gridH = 0, _gridC = 1;
     Rect tileArea() const { int top = barH() + sc(6); return {pad(), top, W - 2 * pad(), briRect().y - sc(10) - top}; }
+    int homeCount() const { return _solo ? _presetCount : _slotCount; }   // tiles on the home screen
     int gridCols() {
-      int n = max(1, (int)_slotCount);
+      int n = max(1, homeCount());
       Rect a = tileArea();
       if (n == _gridN && a.w == _gridW && a.h == _gridH) return _gridC;
       int g = sc(8), best = 1;
@@ -138,7 +142,7 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       return best;
     }
     Rect tileRect(int k) {                             // k = 0-based slot index
-      int n = max(1, (int)_slotCount), c = gridCols(), rws = (n + c - 1) / c, g = sc(8);
+      int n = max(1, homeCount()), c = gridCols(), rws = (n + c - 1) / c, g = sc(8);
       Rect a = tileArea();
       int row = k / c, inRow = (row == rws - 1) ? n - row * c : c, col = k % c;
       int tw = (a.w - (inRow - 1) * g) / inRow, th = (a.h - (rws - 1) * g) / rws;
@@ -197,7 +201,10 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
 
     void buildMenu() {
       _menuN = 0;
-      for (int i = 0; i < MI_COUNT; i++) if (_items & MENU_BITS[i]) _menu[_menuN++] = (uint8_t)i;
+      // standalone: only the entries that work without the main controller
+      const uint16_t soloItems = DI_ONOFF | DI_PRESETS | DI_INFO | DI_DISPLAY;
+      uint16_t items = _solo ? soloItems : _items;
+      for (int i = 0; i < MI_COUNT; i++) if (items & MENU_BITS[i]) _menu[_menuN++] = (uint8_t)i;
     }
 
     void openList(ListKind k, uint32_t now) {
@@ -231,6 +238,7 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
     void setBriFromX(int x) {
       Rect r = briRect();
       int v = constrain((x - r.x) * 255 / max(1, r.w), 0, 255);
+      if (_solo) { setWledBri(v); return; }
       if (v != _bri) { _bri = v; _briDirty = true; _dirty = true; }
     }
 
@@ -244,7 +252,7 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       _drag = Drag::Pending;
       switch (_scr) {
         case Scr::Home:
-          if (briRect().hit(x, y) && linked(now)) { _drag = Drag::Bri; setBriFromX(x); }
+          if (briRect().hit(x, y) && (_solo || linked(now))) { _drag = Drag::Bri; setBriFromX(x); }
           break;
         case Scr::Display:
           if (dispSlider().hit(x, y)) { _drag = Drag::Disp; setDispFromX(x); }
@@ -278,6 +286,12 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       switch (_scr) {
         case Scr::Home: {
           if (menuBtn().hit(x, y)) { go(Scr::Menu, now); return; }
+          if (_solo) {
+            if (powerRect().hit(x, y)) { toggleOnOff(); stateUpdated(CALL_MODE_BUTTON); _dirty = true; return; }
+            for (int k = 0; k < _presetCount; k++)
+              if (tileRect(k).hit(x, y)) { applyPreset(_presetId[k]); _dirty = true; return; }
+            break;
+          }
           if (powerRect().hit(x, y) && link) { _on = !_on; sendOn(_on); _dirty = true; return; }
           for (int k = 0; k < _slotCount; k++)
             if (tileRect(k).hit(x, y) && link) { _slot = k + 1; sendInt("slot", k + 1); _dirty = true; return; }
@@ -288,7 +302,11 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
           for (int i = 0; i < _menuN; i++) {
             if (!menuRect(i).hit(x, y)) continue;
             switch (_menu[i]) {
-              case MI_ONOFF: if (link) { _on = !_on; sendOn(_on); } go(Scr::Home, now); break;
+              case MI_ONOFF:
+                if (_solo) { toggleOnOff(); stateUpdated(CALL_MODE_BUTTON); }
+                else if (link) { _on = !_on; sendOn(_on); }
+                go(Scr::Home, now);
+                break;
               case MI_FX: openList(ListKind::Fx1, now); break;
               case MI_FX2: openList(ListKind::Fx2, now); break;
               case MI_FXCOLOR: _colorCh = 0; go(Scr::Colors, now); break;
@@ -409,9 +427,10 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       const Theme& t = th();
       int y = barH() / 2 + sc(2);
       // connection dot: green = connected and WLED data arrive, yellow = connected without WLED data, red = no connection
-      // (the reason is shown on the Info page)
+      // (the reason is shown on the Info page), grey = standalone (no main controller, WLED is controlled directly)
       bool link = linked(now);
-      d.fillCircle(pad() + sc(6), y, sc(6), !link ? COL_RED : _ddp ? COL_GREEN : COL_YELLOW);
+      d.fillCircle(pad() + sc(6), y, sc(6), _solo ? t.dim : !link ? COL_RED : _ddp ? COL_GREEN : COL_YELLOW);
+      if (_solo) text(d, "ohne Scaler", pad() + sc(20), y, t.dim, fSmall(), middle_left);
       int x = menuBtn().x;
       int mx = x + sc(40), mw = sc(22);   // menu icon: three lines
       for (int i = -1; i <= 1; i++) d.fillRoundRect(mx - mw / 2, y + i * sc(7) - sc(1), mw, sc(3), sc(1), t.text);
@@ -454,7 +473,8 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       const Theme& t = th();
       bool link = linked(now);
       drawStatus(d, now);
-      for (int k = 0; k < _slotCount; k++) {
+      if (_solo) drawPresetTiles(d);
+      else for (int k = 0; k < _slotCount; k++) {
         int slot = k + 1;
         Rect r = tileRect(k);
         bool active = slot == _slot && link;
@@ -478,22 +498,45 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
           tileName(d, nm, r, link ? t.text : t.dim, active);
         }
       }
-      // brightness slider and on/off
+      // brightness slider and on/off (standalone: WLED brightness, off = brightness 0)
+      bool act = link || _solo;
+      bool on = _solo ? bri > 0 : _on;
+      uint8_t v = _solo ? (bri ? bri : briLast) : _bri;
       Rect b = briRect();
       d.fillRoundRect(b.x, b.y, b.w, b.h, b.h / 2, t.card);
-      int fw = b.h + (b.w - b.h) * _bri / 255;
-      d.fillRoundRect(b.x, b.y, fw, b.h, b.h / 2, link ? (_on ? acc() : t.card2) : t.card2);
+      int fw = b.h + (b.w - b.h) * v / 255;
+      d.fillRoundRect(b.x, b.y, fw, b.h, b.h / 2, act ? (on ? acc() : t.card2) : t.card2);
       char s[24];
-      snprintf(s, sizeof(s), "Helligkeit %d %%", (_bri * 100 + 127) / 255);
-      text(d, s, b.x + sc(20), b.y + b.h / 2 + sc(1), link && _on ? textOn(acc()) : t.text, fSmall(), middle_left);
+      snprintf(s, sizeof(s), "Helligkeit %d %%", (v * 100 + 127) / 255);
+      text(d, s, b.x + sc(20), b.y + b.h / 2 + sc(1), act && on ? textOn(acc()) : t.text, fSmall(), middle_left);
       Rect p = powerRect();
-      d.fillRoundRect(p.x, p.y, p.w, p.h, p.h / 2, _on && link ? acc() : t.card);
-      uint32_t pc = _on && link ? textOn(acc()) : t.dim;
+      d.fillRoundRect(p.x, p.y, p.w, p.h, p.h / 2, on && act ? acc() : t.card);
+      uint32_t pc = on && act ? textOn(acc()) : t.dim;
       int cx = p.x + p.w / 2, cy = p.y + p.h / 2, rr = sc(12);   // power symbol
       d.fillArc(cx, cy, rr - sc(3), rr, 300, 360, pc);
       d.fillArc(cx, cy, rr - sc(3), rr, 0, 240, pc);
       d.fillRect(cx - sc(1), cy - rr - sc(2), sc(3), rr, pc);
-      if (!_on && link) text(d, "AUS", b.x + b.w - sc(16), b.y + b.h / 2 + sc(1), warn(), fSmall(), middle_right);
+      if (!on && act) text(d, "AUS", b.x + b.w - sc(16), b.y + b.h / 2 + sc(1), warn(), fSmall(), middle_right);
+    }
+
+    // standalone home: one tile per WLED preset, the active preset framed in the accent colour
+    void drawPresetTiles(LovyanGFX& d) {
+      const Theme& t = th();
+      if (_presetCount == 0) {
+        Rect a = tileArea();
+        text(d, "Keine WLED-Presets", W / 2, a.y + a.h / 2 - sc(12), t.text, fBold());
+        text(d, "im WLED-Webinterface anlegen", W / 2, a.y + a.h / 2 + sc(16), t.dim, fSmall());
+        return;
+      }
+      for (int k = 0; k < _presetCount; k++) {
+        Rect r = tileRect(k);
+        bool active = _presetId[k] == currentPreset;
+        int rad = sc(10);
+        d.fillRoundRect(r.x, r.y, r.w, r.h, rad, t.card);
+        if (active) { for (int b = 0; b < sc(3); b++) d.drawRoundRect(r.x + b, r.y + b, r.w - 2 * b, r.h - 2 * b, rad - b, acc()); }
+        d.fillRoundRect(r.x + sc(8), r.y + sc(8), r.w - sc(16), sc(6), sc(3), active ? acc() : t.card2);
+        tileName(d, _presetName[k], r, t.text, active);
+      }
     }
 
     void drawMenu(LovyanGFX& d, uint32_t now) {
@@ -688,6 +731,9 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       readBattery(now);
       bool link = linked(now);
       if (link != _shownLinked) { _shownLinked = link; _dirty = true; }
+      bool solo = standalone(now);
+      if (solo != _solo) { _solo = solo; _gridN = -1; go(Scr::Home, now); }   // main controller came or went
+      watchWled(now);
       if (_theme != _appliedTheme) { _appliedTheme = _theme; _dirty = true; }
       if (_rot != _appliedRot) _dirty = true;
       if (_dirty && now - _lastDraw >= MIN_DRAW_MS) render(now);

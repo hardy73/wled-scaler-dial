@@ -11,6 +11,9 @@
 //    the dial connects to the sender whose host matches the configured name (or to a configured IP)
 //    and logs in with the pairing code: {"hello":{...,"key":"1234"}}. Wrong code: {"err":"key"}.
 //  - "scaler":{"slot":n,"bri":v,"on":b} in the WLED JSON API and in presets, forwarded to the main controller
+//  - standalone operation without the main controller (WLED drives LEDs on the dial's own outputs):
+//    turning changes the WLED brightness, a press opens the WLED preset list, turning scrolls and
+//    a second press applies the preset. Holding the knob opens the menu (on/off, presets, info, display).
 //
 // Link protocol (one JSON object per line, '\n' terminated):
 //  dial -> main : {"hello":{"fw":"1","ip":"192.168.1.52","host":"wled-dial"}}  until a cfg was received
@@ -127,6 +130,8 @@ class ScalerDialUsermod : public ScalerLinkUsermod {
     uint32_t _uiSince = 0;
     uint32_t _briOverlayUntil = 0;
     uint32_t _lastDraw = 0;
+    bool _solo = false;         // standalone: no main controller, the knob controls WLED itself
+    bool _soloPick = false;     // preset list opened from the standalone home screen (back = home)
 
     static const char _name[];
     static const char _enabledStr[];
@@ -141,7 +146,10 @@ class ScalerDialUsermod : public ScalerLinkUsermod {
     int _menuN = 0;
     void buildMenu() {
       _menuN = 0;
-      for (int i = 0; i < MI_COUNT; i++) if (i == MI_BACK || (_items & MENU_BITS[i])) _menu[_menuN++] = (uint8_t)i;
+      // standalone: only the entries that work without the main controller
+      const uint16_t soloItems = DI_ONOFF | DI_PRESETS | DI_INFO | DI_DISPLAY;
+      uint16_t items = _solo ? soloItems : _items;
+      for (int i = 0; i < MI_COUNT; i++) if (i == MI_BACK || (items & MENU_BITS[i])) _menu[_menuN++] = (uint8_t)i;
     }
 
     // ---------------------------------------------------------------- input
@@ -179,6 +187,7 @@ class ScalerDialUsermod : public ScalerLinkUsermod {
 
     void turnBrightness(int det) {
       int step = abs(det) > 1 ? 12 : 5;   // faster when the knob is turned quickly
+      if (_solo) { setWledBri((int)bri + det * step); return; }
       _bri = constrain((int)_bri + det * step, 0, 255);
       _briDirty = true;
       _dirty = true;
@@ -237,14 +246,24 @@ class ScalerDialUsermod : public ScalerLinkUsermod {
 
     void handleUi(uint32_t now) {
       int det = readDetents();
-      bool twoStage = _ui == Ui::Home && _ctlMode != 0;
+      bool solo = standalone(now);
+      if (solo != _solo) {                       // main controller came or went: start over on the home screen
+        _solo = solo;
+        _soloPick = false;
+        _briOverlayUntil = 0;
+        go(Ui::Home, now);
+      }
+      bool twoStage = _ui == Ui::Home && !_solo && _ctlMode != 0;
       Btn ev = readButton(now, twoStage);
       bool link = linked(now);
       if (_ui == Ui::Home && heldMs(now) >= HOLD_ANIM_MS) _dirty = true;   // ring fills while the knob is held
 
       switch (_ui) {
         case Ui::Home:
-          if (_ctlMode == 0) {
+          if (_solo) {                                         // turn = WLED brightness, press = preset list
+            if (det != 0) { turnBrightness(det); _briOverlayUntil = now + BRI_OVERLAY_MS; }
+            if (ev == Btn::Click) { _soloPick = true; openList(ListKind::Preset, now); }
+          } else if (_ctlMode == 0) {
             if (det != 0) { turnBrightness(det); _briOverlayUntil = now + BRI_OVERLAY_MS; }
             if (ev == Btn::Click && link && _slotCount > 0) { _selSlot = _slot; go(Ui::SlotSelect, now); }
           } else if (_ctlMode == 1) {
@@ -289,15 +308,15 @@ class ScalerDialUsermod : public ScalerLinkUsermod {
           if (ev == Btn::Click) {
             switch (_menu[constrain(_sel, 0, _menuN - 1)]) {
               case MI_ONOFF:
-                _on = !_on;
-                sendOn(_on);
+                if (_solo) { toggleOnOff(); stateUpdated(CALL_MODE_BUTTON); }
+                else { _on = !_on; sendOn(_on); }
                 go(Ui::Home, now);
                 break;
               case MI_FX: openList(ListKind::Fx, now); break;
               case MI_FXCOLOR: openList(ListKind::FxColor, now); break;
               case MI_FX2: openList(ListKind::Fx2, now); break;
               case MI_FX2COLOR: openList(ListKind::Fx2Color, now); break;
-              case MI_PRESETS: openList(ListKind::Preset, now); break;
+              case MI_PRESETS: _soloPick = false; openList(ListKind::Preset, now); break;
               case MI_DISPLAY: openList(ListKind::Disp, now); break;
               case MI_INFO:
                 go(Ui::Info, now);
@@ -322,10 +341,12 @@ class ScalerDialUsermod : public ScalerLinkUsermod {
               case ListKind::Disp: _dispBright = (_sel + 1) * 10; sendInt("disp", _dispBright); break;
               default: applyPreset(_presetId[_sel]); break;
             }
+            _soloPick = false;
             go(Ui::Home, now);
           } else if (ev == Btn::Click || ev == Btn::Long) {
             _sel = 0;
-            go(Ui::Menu, now);
+            go(_soloPick ? Ui::Home : Ui::Menu, now);
+            _soloPick = false;
           }
           if (now - _uiSince > MENU_TIMEOUT_MS) go(Ui::Home, now);
           break;
@@ -422,11 +443,12 @@ class ScalerDialUsermod : public ScalerLinkUsermod {
 
     // Brightness gauge in the menu colour (full circle at 100 %) with the value in the middle
     void drawBriGauge(LovyanGFX& d) {
+      uint8_t v = _solo ? bri : _bri;                  // standalone: WLED brightness
       int w = _ringW ? _ringW : GAUGE_DEFAULT_W;      // the gauge is shown even when the ring is off
       d.fillArc(CX, CY, RING_OUTER - w, RING_OUTER, 0, 360, COL_TRACK);
-      arcFromTop(d, RING_OUTER - w, RING_OUTER, 360.0f * _bri / 255.0f, _menuColor);
+      arcFromTop(d, RING_OUTER - w, RING_OUTER, 360.0f * v / 255.0f, _menuColor);
       char pct[8];
-      snprintf(pct, sizeof(pct), "%d%%", (_bri * 100 + 127) / 255);
+      snprintf(pct, sizeof(pct), "%d%%", (v * 100 + 127) / 255);
       d.setFont(&fonts::FreeSansBold24pt7b);
       d.setTextSize(1.5f);
       d.setTextDatum(middle_center);
@@ -458,7 +480,20 @@ class ScalerDialUsermod : public ScalerLinkUsermod {
 
     // Home screen: closed ring in the slot colour; while the brightness is being changed the ring becomes
     // the brightness gauge.
+    // Standalone home screen: ring in the first colour of the main segment, name of the active preset
+    void drawSoloHome(LovyanGFX& d) {
+      if (_briOverlayUntil) { drawBriGauge(d); return; }
+      uint32_t col = strip.getMainSegment().colors[0] & 0xFFFFFF;
+      if (col == 0) col = _menuColor;
+      if (!bri) col = COL_DIM;
+      if (_ringW) d.fillArc(CX, CY, RING_OUTER - _ringW, RING_OUTER, 0, 360, col);
+      const char* name = currentPresetName();
+      drawFitText(d, name ? name : "WLED", bri ? COL_TEXT : COL_DIM, 0);
+      drawSmall(d, bri ? "ohne Scaler" : "AUS", 206, COL_DIM);
+    }
+
     void drawHome(LovyanGFX& d, uint32_t now) {
+      if (_solo) { drawSoloHome(d); return; }
       uint32_t col = _on ? slotColor(_slot) : COL_DIM;
       bool adjusting = _briOverlayUntil != 0;
       uint32_t held = heldMs(now);
@@ -600,6 +635,7 @@ class ScalerDialUsermod : public ScalerLinkUsermod {
       linkLoop(now);
 
       if (!_lcdOk) return;
+      watchWled(now);
       handleUi(now);
       if (_dirty && now - _lastDraw >= MIN_DRAW_MS) render(now);
     }

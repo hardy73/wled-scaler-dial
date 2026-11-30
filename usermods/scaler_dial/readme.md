@@ -59,6 +59,37 @@ brightness, then a second time up to the menu; mode 3: up to the menu). In menus
 The ring is closed in the slot colour (over a logo only if "also with logo" is set); while the brightness changes it shows the value in the menu colour
 (full circle at 100 %).
 
+## Standalone operation (without the main controller)
+
+Dial and panels can drive LEDs themselves: WLED supports several outputs at the same time, so a physical
+WS281x output can run next to (or instead of) the DDP output to the main controller. When no main controller is
+connected (8 s after boot, or 5 s after the link was lost) the unit controls its own WLED instance:
+
+- **Dial:** turning changes the WLED brightness (ring gauge), a short press opens the list of WLED presets,
+  turning scrolls, a second press applies the preset (a 1 s hold goes back). The home screen shows the name of the
+  active preset; a 1 s hold opens the menu (on/off, presets, info, display).
+- **Panels:** the home tiles are the WLED presets (tap = apply, the active preset is framed), the slider sets the
+  WLED brightness and the button switches WLED on and off. The status dot is grey ("ohne Scaler").
+
+When the main controller connects, the units switch back to the normal scaler screens. Standalone operation can be
+switched off with the `standalone` setting. Up to 16 presets (ids 1..100) are shown.
+
+### LED outputs
+
+Configure them in WLED: *Config → LED Preferences → add output*, type WS281x/SK6812, GPIO as below.
+
+| Unit | Connector | GPIO (output 1 / 2) |
+| --- | --- | --- |
+| Dial ONX2424G013 | 2x4 pin header (5 V, GND, IO) | GPIO10 / GPIO11 (GPIO17 / GPIO18 also free) |
+| Panel ONX3248G035 / ONX2432G028 | Grove UART1 connector (5 V, GND, IO13, IO12) | GPIO13 / GPIO12 |
+
+- The GPIOs have 3.3 V levels. Most WS2812B strips work with short wires; a level shifter (e.g. 74AHCT125 at 5 V)
+  is recommended for reliable operation.
+- Supply the LEDs separately with 5 V (the pin header / Grove connector cannot carry LED currents) and connect
+  GND of the LED supply with GND of the unit.
+- Check the pin order of the dial's pin header in the ONX2424G013 schematic (Nextion wiki) before wiring.
+- On the panels GPIO12/13 are the Grove UART1 pins; they are free because the panels use only the WLAN link.
+
 ## Logos and preview
 
 - Each program slot of the main controller can have a logo (shown or hidden per slot) (PNG or JPG, 240x240, prepared in the main controller's
@@ -82,5 +113,6 @@ or stored in a preset (API command field). The dial forwards them to the main co
 | `wifiLink` | link over WLAN when USB is not connected (default on) |
 | `controller` | host name or IP of the main controller (default `scaler`) |
 | `pairCode` | pairing code from the main controller's web UI; empty = no WLAN link |
+| `standalone` | without a main controller the unit controls WLED brightness and presets itself (default on) |
 
 AI-assisted: this usermod was written with the help of an AI system (Claude).

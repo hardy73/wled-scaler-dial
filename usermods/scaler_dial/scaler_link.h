@@ -30,6 +30,7 @@ constexpr uint32_t LOGO_RETRY_MS = 60000;
 constexpr uint32_t LINK_TIMEOUT_MS = 5000;
 constexpr uint32_t PING_MS = 2000;
 constexpr uint32_t BRI_SEND_MS = 40;
+constexpr uint32_t STANDALONE_DELAY_MS = 8000;   // after boot: wait this long for the main controller before going standalone
 
 // Menu items enabled by the main controller ("items" in the cfg message, same bits as DI_* there)
 enum : uint16_t { DI_ONOFF = 1, DI_FX1 = 2, DI_FX1COL = 4, DI_FX2 = 8, DI_FX2COL = 16, DI_PRESETS = 32, DI_INFO = 64,
@@ -138,6 +139,14 @@ class ScalerLinkUsermod : public Usermod {
     volatile int16_t _pendSlot = -1;
     volatile int16_t _pendBri = -1;
     volatile int8_t _pendOn = -1;
+
+    // standalone (no main controller): the unit controls its own WLED outputs (brightness, presets)
+    bool _standaloneOn = true;             // config: standalone operation allowed
+    bool _bootWait = true;                 // true during STANDALONE_DELAY_MS after boot
+    bool _presetsScanned = false;
+    unsigned long _presetsScanTime = 0;    // presetsModifiedTime of the last scan
+    uint8_t _shownWBri = 0;
+    int16_t _shownPreset = -1;
 
     // brightness sending
     bool _briDirty = false;
@@ -582,6 +591,40 @@ class ScalerLinkUsermod : public Usermod {
       sendShotChunk();
     }
 
+    // the unit runs without the main controller and controls WLED directly
+    bool standalone(uint32_t now) const { return _standaloneOn && !_bootWait && !linked(now); }
+
+    // WLED master brightness (0 = off); turning up from off switches on
+    void setWledBri(int v) {
+      v = constrain(v, 0, 255);
+      if (v == bri) return;
+      bri = v;
+      stateUpdated(CALL_MODE_DIRECT_CHANGE);
+      _dirty = true;
+    }
+
+    // rescans the preset list when presets.json was changed
+    void ensurePresets() {
+      if (_presetsScanned && presetsModifiedTime == _presetsScanTime) return;
+      scanPresets();
+      _presetsScanned = true;
+      _presetsScanTime = presetsModifiedTime;
+      _dirty = true;
+    }
+
+    // name of the active WLED preset, nullptr if none of the listed presets is active
+    const char* currentPresetName() const {
+      for (int i = 0; i < _presetCount; i++) if (_presetId[i] == currentPreset) return _presetName[i];
+      return nullptr;
+    }
+
+    // standalone: redraw when the WLED state was changed elsewhere (web UI, app, button)
+    void watchWled(uint32_t now) {
+      if (!standalone(now)) return;
+      ensurePresets();
+      if (bri != _shownWBri || currentPreset != _shownPreset) { _shownWBri = bri; _shownPreset = currentPreset; _dirty = true; }
+    }
+
     void scanPresets() {
       _presetCount = 0;
       String name;
@@ -597,6 +640,7 @@ class ScalerLinkUsermod : public Usermod {
 
     // link work in loop(): reading, WLAN, API commands, keep-alive, logos and screenshot transfers
     void linkLoop(uint32_t now) {
+      if (_bootWait && now > STANDALONE_DELAY_MS) { _bootWait = false; _dirty = true; }
       readLink(now);
       wifiLink(now);
       updateVia(now);
@@ -635,6 +679,7 @@ class ScalerLinkUsermod : public Usermod {
       top[F("wifiLink")] = _wifiLink;
       top[F("controller")] = _cfgHost;
       top[F("pairCode")] = _pairCode;
+      top[F("standalone")] = _standaloneOn;
     }
 
     bool linkReadConfig(JsonObject& top) {
@@ -642,6 +687,7 @@ class ScalerLinkUsermod : public Usermod {
       ok &= getJsonValue(top[F("wifiLink")], _wifiLink, true);
       ok &= getJsonValue(top[F("controller")], _cfgHost, String("scaler"));
       ok &= getJsonValue(top[F("pairCode")], _pairCode, String(""));
+      ok &= getJsonValue(top[F("standalone")], _standaloneOn, true);
       _cfgHost.trim();
       _pairCode.trim();
       if (!_cfgHost.length()) _cfgHost = "scaler";
@@ -655,6 +701,7 @@ class ScalerLinkUsermod : public Usermod {
       s.printf("addInfo('%s:wifiLink',1,'link over WLAN');", name);
       s.printf("addInfo('%s:controller',1,'name or IP of the main controller');", name);
       s.printf("addInfo('%s:pairCode',1,'pairing code from the main controller web UI (System)');", name);
+      s.printf("addInfo('%s:standalone',1,'without main controller: control WLED brightness and presets');", name);
     }
 
   public:
