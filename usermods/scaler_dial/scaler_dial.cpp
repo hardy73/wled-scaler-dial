@@ -23,35 +23,18 @@
 //                 dial -> main {"lack":{"id":"<id>","o":received}} after every chunk (stop and wait)
 //  screenshot   : main -> dial {"shot":1}, dial -> main {"shot":{"n":total,"o":offset,"d":"<base64>"}},
 //                 main -> dial {"sack":received}
-#include "wled.h"
+#ifndef SCALER_PANEL      // the touch panel builds use scaler_panel.cpp instead
+#include "scaler_link.h"
 #include "dial_display.h"
-#include "dial_codec.h"
 #include "soc/gpio_reg.h"
 #include <math.h>
-#include <AsyncTCP.h>
-#include <WiFiUdp.h>
-#include "freertos/stream_buffer.h"
 
 namespace {
 
 using namespace scaler_dial;
 
-constexpr int MAX_SLOTS = 8;
-constexpr int SLOT_NAME_LEN = 20;
-constexpr int MAX_FX = 32;
-constexpr int FX_NAME_MAX = 15;
-constexpr int MAX_PRESET_LIST = 16;
-constexpr int PRESET_SCAN_MAX_ID = 100;
-constexpr size_t RX_BUF = 1536;
-constexpr size_t CHUNK_RAW = 600;                       // payload per logo/screenshot chunk
-constexpr size_t CHUNK_B64 = (CHUNK_RAW + 2) / 3 * 4;
-constexpr size_t LOGO_MAX_BYTES = 200 * 1024;
-constexpr uint32_t CHUNK_TIMEOUT_MS = 1000;
-constexpr uint32_t LOGO_RETRY_MS = 60000;
 constexpr int DISP_W = 240, DISP_H = 240;
 
-constexpr uint32_t LINK_TIMEOUT_MS = 5000;
-constexpr uint32_t PING_MS = 2000;
 constexpr uint32_t LONG_PRESS_MS = 1000;      // menu (control mode 0) and "back" in menus
 constexpr uint32_t BRI_HOLD_MS = 1000;        // control mode 1: release after 1 s = brightness
 constexpr uint32_t MENU_HOLD_MS = 3000;       // control modes 1/2: hold 3 s = menu
@@ -62,7 +45,6 @@ constexpr uint32_t DEBOUNCE_MS = 25;
 constexpr uint32_t SLOT_TIMEOUT_MS = 5000;
 constexpr uint32_t MENU_TIMEOUT_MS = 30000;
 constexpr uint32_t BRI_OVERLAY_MS = 1500;
-constexpr uint32_t BRI_SEND_MS = 40;
 constexpr uint32_t MIN_DRAW_MS = 30;
 
 constexpr int CX = 120, CY = 120;
@@ -107,42 +89,22 @@ const FontFam FONT_FAMS[] = {
 };
 constexpr int NUM_FONTS = sizeof(FONT_FAMS) / sizeof(FONT_FAMS[0]);
 
-// FX colour choices in the short menu (display fonts are ASCII only, hence no umlauts)
-struct NamedColor { const char* name; uint32_t rgb; };
-const NamedColor FX_COLORS[] = {
-  {"Rot", 0xFF0000}, {"Orange", 0xFF8000}, {"Gelb", 0xFFD000}, {"Gruen", 0x00FF00}, {"Tuerkis", 0x00FFC0},
-  {"Blau", 0x0040FF}, {"Lila", 0x8000FF}, {"Pink", 0xFF00A0}, {"Weiss", 0xFFFFFF}, {"Warmweiss", 0xFFB060},
-};
-constexpr int NUM_FX_COLORS = sizeof(FX_COLORS) / sizeof(FX_COLORS[0]);
 
-const char* const MENU_ITEMS[] = {"An / Aus", "FX-Effekt", "FX-Farbe", "WLED-Presets", "Info", "Zurueck"};
-constexpr int NUM_MENU_ITEMS = sizeof(MENU_ITEMS) / sizeof(MENU_ITEMS[0]);
-enum MenuItem { MI_ONOFF, MI_FX, MI_FXCOLOR, MI_PRESETS, MI_INFO, MI_BACK };
-
-// black text on light colours, white text on dark colours
-uint32_t textOn(uint32_t c) {
-  uint32_t y = ((c >> 16) & 0xFF) * 299 + ((c >> 8) & 0xFF) * 587 + (c & 0xFF) * 114;
-  return y > 130000 ? COL_BG : COL_TEXT;
-}
-
-uint32_t parseHex(const char* s, uint32_t def) {
-  if (!s || !*s) return def;
-  if (*s == '#') s++;
-  char* end = nullptr;
-  unsigned long v = strtoul(s, &end, 16);
-  return (end && end != s) ? (uint32_t)(v & 0xFFFFFF) : def;
-}
+// Menu: the entries shown are chosen in the main controller's web UI ("items"), "Zurueck" is always last
+enum MenuItem { MI_ONOFF, MI_FX, MI_FXCOLOR, MI_FX2, MI_FX2COLOR, MI_PRESETS, MI_INFO, MI_DISPLAY, MI_BACK, MI_COUNT };
+const char* const MENU_NAMES[MI_COUNT] = {"An / Aus", "FX-Effekt", "FX-Farbe", "FX 2 Effekt", "FX 2 Farbe", "WLED-Presets", "Info",
+                                          "Display", "Zurueck"};
+const uint16_t MENU_BITS[MI_COUNT] = {DI_ONOFF, DI_FX1, DI_FX1COL, DI_FX2, DI_FX2COL, DI_PRESETS, DI_INFO, DI_DISPLAY, 0};
 
 }  // namespace
 
-class ScalerDialUsermod : public Usermod {
+class ScalerDialUsermod : public ScalerLinkUsermod {
   private:
     enum class Ui : uint8_t { Home, SlotSelect, Menu, List, Info, Bri };
-    enum class ListKind : uint8_t { Fx, FxColor, Preset };
+    enum class ListKind : uint8_t { Fx, FxColor, Fx2, Fx2Color, Preset, Disp };
     enum class Btn : uint8_t { None, Click, Long, Mid };   // Mid: released after BRI_HOLD_MS (modes 1/2)
 
     // settings (usermod settings page)
-    bool _enabled = true;
     int8_t _encDir = 1;
     uint8_t _encCounts = 4;
 
@@ -157,69 +119,6 @@ class ScalerDialUsermod : public Usermod {
     uint32_t _keyChangedAt = 0, _btnDownAt = 0;
     uint8_t _appliedDisp = 0;
 
-    // link
-    char _rx[RX_BUF];
-    size_t _rxLen = 0;
-    bool _rxOverflow = false;
-    uint32_t _lastRx = 0, _lastTx = 0;
-    // link over WLAN
-    enum : uint8_t { VIA_NONE = 0, VIA_USB = 1, VIA_WIFI = 2 };
-    uint8_t _via = VIA_NONE;
-    uint32_t _usbLastRx = 0, _tcpLastRx = 0;
-    bool _wifiLink = true;                 // config: WLAN link allowed
-    String _cfgHost = "scaler";            // config: name (or IP) of the main controller
-    String _pairCode = "";                 // config: pairing code shown in the main controller's web UI
-    AsyncClient* _tcp = nullptr;
-    volatile bool _tcpUp = false, _tcpBusy = false;
-    StreamBufferHandle_t _tcpRxSb = nullptr;
-    char _rx2[RX_BUF];
-    size_t _rx2Len = 0;
-    bool _rx2Overflow = false;
-    WiFiUDP _udp;
-    bool _udpOn = false;
-    IPAddress _mainAddr;
-    uint16_t _mainPort = 4050;
-    uint32_t _tcpTryAt = 0, _tcpBackoff = 3000;
-    const char* _wifiErr = nullptr;        // shown on the display
-    bool _haveCfg = false;
-    bool _shownLinked = false;
-    DynamicJsonDocument* _doc = nullptr;
-
-    // configuration received from the main controller
-    uint8_t _slotCount = 2;
-    char _slotName[MAX_SLOTS][SLOT_NAME_LEN + 1] = {};
-    uint32_t _slotColor[MAX_SLOTS] = {0xE80018, 0x0078FF, 0x20D020, 0xFFA000, 0xA040FF, 0x00C0C0, 0xFF60A0, 0xFFFFFF};
-    uint8_t _slotFont[MAX_SLOTS] = {};
-    uint32_t _menuColor = 0xFFA500;
-    uint8_t _ringW = 12;
-    bool _ringLogo = true;   // ring also over a logo
-    uint8_t _dispBright = 80;
-    uint8_t _ctlMode = 0;   // 0: turn = brightness, press = slot, 1 s = menu | 1: turn + press = slot, 1 s = brightness, 5 s = menu
-                            // 2: turn = slot directly, press toggles slot/brightness, 5 s = menu
-    uint8_t _fxCount = 0;
-    char _fxName[MAX_FX][FX_NAME_MAX + 1] = {};
-    char _slotLogo[MAX_SLOTS][9] = {};
-    bool _slotLogoOn[MAX_SLOTS] = {true, true, true, true, true, true, true, true};
-    char _mainHost[33] = "";
-    char _mainIp[16] = "";
-
-    // status received from the main controller
-    uint8_t _slot = 1;      // 1-based
-    uint8_t _bri = 128;     // master brightness of all outputs
-    bool _on = true;
-    bool _ddp = false;
-    uint8_t _fxMode = 0;
-    uint32_t _fxColor = 0xFFA000;
-
-    // pending commands from the WLED JSON API (set in the web server task, sent from loop())
-    volatile int16_t _pendSlot = -1;
-    volatile int16_t _pendBri = -1;
-    volatile int8_t _pendOn = -1;
-
-    // brightness sending
-    bool _briDirty = false;
-    uint32_t _lastBriSend = 0;
-
     // UI
     Ui _ui = Ui::Home;
     ListKind _listKind = ListKind::Fx;
@@ -227,428 +126,22 @@ class ScalerDialUsermod : public Usermod {
     int _selSlot = 1;
     uint32_t _uiSince = 0;
     uint32_t _briOverlayUntil = 0;
-    bool _dirty = true;
     uint32_t _lastDraw = 0;
-    uint8_t _presetCount = 0;
-    uint8_t _presetId[MAX_PRESET_LIST] = {};
-    char _presetName[MAX_PRESET_LIST][SLOT_NAME_LEN + 1] = {};
-
-    // logos: files /scl_<id>.img in the WLED file system, decoded into a 240x240 sprite when shown
-    LGFX_Sprite _logoSpr{&_lcd};
-    bool _logoSprOk = false;
-    char _logoShown[9] = "";             // id currently decoded into _logoSpr
-    bool _logoShownOk = false;
-    char _lgReq[9] = "";                 // logo being requested/received
-    uint32_t _lgReqAt = 0;
-    uint32_t _lgRecvOff = 0, _lgTotal = 0;
-    File _lgFile;
-    char _lgFailed[MAX_SLOTS][9] = {};   // ids the main controller does not have (retried after a while)
-    uint32_t _lgFailedAt = 0;
-    bool _cleanupDue = false;
-
-    // screenshot
-    uint8_t* _shot = nullptr;
-    size_t _shotLen = 0, _shotOff = 0, _shotLast = 0;
-    bool _shotActive = false;
-    uint32_t _shotSentAt = 0;
-    uint8_t _shotTries = 0;
 
     static const char _name[];
     static const char _enabledStr[];
     static const char _encDirStr[];
     static const char _encCountsStr[];
 
-    // ---------------------------------------------------------------- link
-    bool linked(uint32_t now) const { return _via != VIA_NONE && _lastRx != 0 && now - _lastRx < LINK_TIMEOUT_MS; }
+    const char* devType() const override { return "dial"; }
+    LGFX_Sprite* shotCanvas() override { return _canvasOk ? &_canvas : nullptr; }
 
-    bool tcpSend(const char* line) {
-      if (!_tcp || !_tcpUp) return false;
-      size_t n = strlen(line);
-      if (_tcp->space() < n + 1) return false;      // full: the stop-and-wait transfers retry later
-      _tcp->add(line, n);
-      _tcp->add("\n", 1);
-      return _tcp->send();
-    }
-
-    // line to the main controller over the active link; while not linked, to both (hello)
-    void sendLine(const char* line) {
-      if (_via != VIA_WIFI) { Serial.print(line); Serial.print('\n'); }
-      if (_via != VIA_USB) tcpSend(line);
-      _lastTx = millis();
-    }
-
-    void sendHello() {
-      char buf[160];
-      IPAddress ip = WLEDNetwork.localIP();
-      snprintf(buf, sizeof(buf), "{\"hello\":{\"fw\":\"1\",\"ip\":\"%u.%u.%u.%u\",\"host\":\"%s\",\"key\":\"%s\"}}",
-               ip[0], ip[1], ip[2], ip[3], cmDNS, _pairCode.c_str());
-      sendLine(buf);
-    }
-
-    void sendInt(const char* key, int v) {
-      char buf[40];
-      snprintf(buf, sizeof(buf), "{\"%s\":%d}", key, v);
-      sendLine(buf);
-    }
-
-    void sendOn(bool on) { sendLine(on ? "{\"on\":true}" : "{\"on\":false}"); }
-
-    void sendFxMode(int m) {
-      char buf[40];
-      snprintf(buf, sizeof(buf), "{\"fx\":{\"m\":%d}}", m);
-      sendLine(buf);
-    }
-
-    void sendFxColor(uint32_t c) {
-      char buf[40];
-      snprintf(buf, sizeof(buf), "{\"fx\":{\"c1\":\"%06X\"}}", (unsigned)(c & 0xFFFFFF));
-      sendLine(buf);
-    }
-
-    void feedChar(int c, char* buf, size_t& len, bool& overflow, uint32_t now, uint8_t via) {
-      if (c == '\n' || c == '\r') {
-        if (len > 0 && !overflow) {
-          buf[len] = 0;
-          handleLine(buf, now, via);
-        }
-        len = 0;
-        overflow = false;
-        return;
-      }
-      if (len < RX_BUF - 1) buf[len++] = (char)c;
-      else overflow = true;   // line too long: dropped as a whole
-    }
-
-    void readLink(uint32_t now) {
-      while (Serial.available() > 0) {
-        int c = Serial.read();
-        if (c < 0) break;
-        feedChar(c, _rx, _rxLen, _rxOverflow, now, VIA_USB);
-      }
-      if (_tcpRxSb) {
-        uint8_t b[128];
-        size_t n;
-        while ((n = xStreamBufferReceive(_tcpRxSb, b, sizeof(b), 0)) > 0)
-          for (size_t i = 0; i < n; i++) feedChar(b[i], _rx2, _rx2Len, _rx2Overflow, now, VIA_WIFI);
-      }
-    }
-
-    // ---------------------------------------------------------------- link over WLAN
-    void tcpClose() {
-      if (_tcp) _tcp->close();
-      _tcpUp = false;
-    }
-
-    void wifiLink(uint32_t now) {
-      bool usbActive = _usbLastRx != 0 && now - _usbLastRx < LINK_TIMEOUT_MS;
-      bool want = _enabled && _wifiLink && _pairCode.length() > 0 && WLED_CONNECTED && !usbActive;
-      if (!want) {
-        if (_tcpUp || _tcpBusy) tcpClose();
-        return;
-      }
-      // find the main controller: fixed IP, or the UDP beacon of the controller with the configured name
-      IPAddress fixed;
-      if (fixed.fromString(_cfgHost)) { _mainAddr = fixed; _mainPort = 4050; }
-      if (!_udpOn) _udpOn = _udp.begin(4050);
-      int sz = _udpOn ? _udp.parsePacket() : 0;
-      if (sz > 0 && sz < 160) {
-        char b[160];
-        int n = _udp.read(b, sizeof(b) - 1);
-        b[n > 0 ? n : 0] = 0;
-        StaticJsonDocument<192> d;
-        if (!deserializeJson(d, b)) {
-          const char* h = d[F("scaler")][F("host")] | "";
-          if (_cfgHost.equalsIgnoreCase(h) || _cfgHost.equalsIgnoreCase(String(h) + ".local")) {
-            _mainAddr = _udp.remoteIP();
-            _mainPort = d[F("scaler")][F("port")] | 4050;
-          }
-        }
-      } else if (sz > 0) _udp.clear();
-      if (_tcpUp || _tcpBusy || (uint32_t)_mainAddr == 0 || now - _tcpTryAt < _tcpBackoff) return;
-      _tcpTryAt = now;
-      if (!_tcp) {
-        _tcp = new AsyncClient();
-        _tcp->setNoDelay(true);
-        _tcp->onConnect([](void* arg, AsyncClient*) {
-          auto* self = (ScalerDialUsermod*)arg;
-          self->_tcpUp = true; self->_tcpBusy = false; self->_tcpBackoff = 3000;
-        }, this);
-        _tcp->onDisconnect([](void* arg, AsyncClient*) { auto* self = (ScalerDialUsermod*)arg; self->_tcpUp = false; self->_tcpBusy = false; }, this);
-        _tcp->onError([](void* arg, AsyncClient*, int8_t) { auto* self = (ScalerDialUsermod*)arg; self->_tcpUp = false; self->_tcpBusy = false; }, this);
-        _tcp->onData([](void* arg, AsyncClient*, void* data, size_t len) {
-          auto* self = (ScalerDialUsermod*)arg;
-          if (self->_tcpRxSb) xStreamBufferSend(self->_tcpRxSb, data, len, 0);   // full: dropped, transfers retry
-        }, this);
-      }
-      _rx2Len = 0;
-      _rx2Overflow = false;
-      if (_tcpRxSb) xStreamBufferReset(_tcpRxSb);
-      _tcpBusy = _tcp->connect(_mainAddr, _mainPort);
-    }
-
-    void updateVia(uint32_t now) {
-      bool usb = _usbLastRx != 0 && now - _usbLastRx < LINK_TIMEOUT_MS;
-      bool wifi = _tcpUp && _tcpLastRx != 0 && now - _tcpLastRx < LINK_TIMEOUT_MS;
-      uint8_t v = usb ? VIA_USB : wifi ? VIA_WIFI : VIA_NONE;
-      if (v != _via) {
-        _via = v;
-        _haveCfg = false;    // new link: ask for the configuration again
-        _dirty = true;
-      }
-    }
-
-    void handleLine(const char* line, uint32_t now, uint8_t via) {
-      if (line[0] != '{' || !_doc) return;
-      _doc->clear();
-      if (deserializeJson(*_doc, line)) return;
-      JsonObject root = _doc->as<JsonObject>();
-      if (root.isNull()) return;
-      if (via == VIA_WIFI) {
-        const char* err = root[F("err")] | "";
-        if (err[0]) {          // refused by the main controller: wait before trying again
-          _wifiErr = strcmp(err, "key") == 0 ? "Kopplungscode falsch" : "WLAN am Controller aus";
-          _tcpBackoff = 30000;
-          tcpClose();
-          _dirty = true;
-          return;
-        }
-        _wifiErr = nullptr;
-        _tcpLastRx = now;
-      } else {
-        _usbLastRx = now;
-      }
-      updateVia(now);
-      if (via != _via) return;   // the other link is active
-      _lastRx = now;
-
-      JsonObject cfg = root[F("cfg")];
-      if (!cfg.isNull()) {
-        JsonArray slots = cfg[F("slots")];
-        if (!slots.isNull()) {
-          uint8_t n = 0;
-          for (JsonObject s : slots) {
-            if (n >= MAX_SLOTS) break;
-            strlcpy(_slotName[n], s[F("n")] | "", sizeof(_slotName[n]));
-            _slotColor[n] = parseHex(s[F("c")] | "", _slotColor[n]);
-            int f = s[F("f")] | 0;
-            _slotFont[n] = (f >= 0 && f < NUM_FONTS) ? f : 0;
-            const char* lg = s[F("lg")] | "";
-            if (scaler_dial::validLogoId(lg)) strlcpy(_slotLogo[n], lg, sizeof(_slotLogo[n]));
-            else _slotLogo[n][0] = 0;
-            _slotLogoOn[n] = s[F("lo")] | true;
-            n++;
-          }
-          if (n > 0) _slotCount = n;
-        }
-        _menuColor = parseHex(cfg[F("menu")] | "", _menuColor);
-        int ring = cfg[F("ring")] | (int)_ringW;
-        _ringW = constrain(ring, 0, 30);
-        _ringLogo = cfg[F("rl")] | true;
-        int ctl = cfg[F("ctl")] | (int)_ctlMode;
-        _ctlMode = constrain(ctl, 0, 2);
-        int disp = cfg[F("disp")] | (int)_dispBright;
-        _dispBright = constrain(disp, 10, 100);
-        JsonArray fx = cfg[F("fx")];
-        if (!fx.isNull()) {
-          uint8_t n = 0;
-          for (JsonVariant v : fx) {
-            if (n >= MAX_FX) break;
-            strlcpy(_fxName[n], v | "", sizeof(_fxName[n]));
-            n++;
-          }
-          _fxCount = n;
-        }
-        strlcpy(_mainHost, cfg[F("host")] | (const char*)_mainHost, sizeof(_mainHost));
-        strlcpy(_mainIp, cfg[F("ip")] | (const char*)_mainIp, sizeof(_mainIp));
-        _haveCfg = true;
-        _cleanupDue = true;
-        _logoShown[0] = 0;   // re-check the shown logo
-        _dirty = true;
-      }
-
-      JsonObject lg = root[F("logo")];
-      if (!lg.isNull()) handleLogoChunk(lg);
-      if (root[F("shot")].is<int>()) startShot();
-      if (root[F("sack")].is<long>()) handleShotAck(root[F("sack")].as<long>());
-
-      JsonObject st = root[F("st")];
-      if (!st.isNull()) {
-        int slot = st[F("slot")] | (int)_slot;
-        if (slot >= 1 && slot <= MAX_SLOTS) _slot = slot;
-        // keep the local value while the knob is being turned
-        if (!_briDirty && millis() - _lastBriSend > 500) _bri = constrain((int)(st[F("bri")] | (int)_bri), 0, 255);
-        _on = st[F("on")] | _on;
-        _ddp = st[F("ddp")] | _ddp;
-        _fxMode = st[F("fxm")] | (int)_fxMode;
-        _fxColor = parseHex(st[F("fxc")] | "", _fxColor);
-        _dirty = true;
-      }
-    }
-
-    // ---------------------------------------------------------------- logos
-    static void logoFile(const char* id, char* path, size_t n) { snprintf(path, n, "/scl_%s.img", id); }
-
-    bool haveLogo(const char* id) {
-      if (!id[0]) return false;
-      char p[24];
-      logoFile(id, p, sizeof(p));
-      return WLED_FS.exists(p);
-    }
-
-    bool logoFailed(const char* id) const {
-      for (int i = 0; i < MAX_SLOTS; i++) if (strcmp(_lgFailed[i], id) == 0) return true;
-      return false;
-    }
-
-    void markLogoFailed(const char* id) {
-      for (int i = 0; i < MAX_SLOTS; i++) if (!_lgFailed[i][0]) { strlcpy(_lgFailed[i], id, sizeof(_lgFailed[i])); break; }
-      _lgFailedAt = millis();
-    }
-
-    void sendLogoAck() {
-      char buf[64];
-      snprintf(buf, sizeof(buf), "{\"lack\":{\"id\":\"%s\",\"o\":%lu}}", _lgReq, (unsigned long)_lgRecvOff);
-      sendLine(buf);
-    }
-
-    void abortLogo() {
-      if (_lgFile) _lgFile.close();
-      WLED_FS.remove("/scl_tmp");
-      _lgReq[0] = 0;
-    }
-
-    // one chunk of a logo file from the main controller
-    void handleLogoChunk(JsonObject lg) {
-      const char* id = lg[F("id")] | "";
-      long total = lg[F("n")] | -1L, off = lg[F("o")] | -1L;
-      const char* d = lg[F("d")] | "";
-      if (!_lgReq[0] || strcmp(id, _lgReq) != 0 || off < 0) return;
-      if (total <= 0 || total > (long)LOGO_MAX_BYTES) { markLogoFailed(_lgReq); abortLogo(); return; }
-      _lgReqAt = millis();
-      if (off == 0 && _lgRecvOff == 0 && !_lgFile) {
-        _lgFile = WLED_FS.open("/scl_tmp", "w");
-        if (!_lgFile) { abortLogo(); return; }
-        _lgTotal = total;
-      }
-      if ((uint32_t)off == _lgRecvOff && _lgFile) {
-        static uint8_t buf[CHUNK_RAW];
-        long k = scaler_dial::b64Decode(d, buf, sizeof(buf));
-        if (k <= 0 || _lgRecvOff + k > _lgTotal || _lgFile.write(buf, k) != (size_t)k) { abortLogo(); return; }
-        _lgRecvOff += k;
-      }
-      sendLogoAck();   // also repeats the ack for a duplicate chunk
-      if (_lgRecvOff >= _lgTotal && _lgFile) {
-        _lgFile.close();
-        char p[24];
-        logoFile(_lgReq, p, sizeof(p));
-        WLED_FS.remove(p);
-        WLED_FS.rename("/scl_tmp", p);
-        _lgReq[0] = 0;
-        _logoShown[0] = 0;
-        _dirty = true;
-      }
-    }
-
-    // asks for the next missing logo of the configured slots
-    void requestLogos(uint32_t now) {
-      if (_lgReq[0]) {
-        if (now - _lgReqAt > 3 * CHUNK_TIMEOUT_MS + 2000) abortLogo();   // main controller gave up
-        return;
-      }
-      if (_lgFailedAt && now - _lgFailedAt > LOGO_RETRY_MS) { memset(_lgFailed, 0, sizeof(_lgFailed)); _lgFailedAt = 0; }
-      for (int k = 0; k < _slotCount; k++) {
-        const char* id = _slotLogo[k];
-        if (!id[0] || haveLogo(id) || logoFailed(id)) continue;
-        strlcpy(_lgReq, id, sizeof(_lgReq));
-        _lgRecvOff = 0;
-        _lgTotal = 0;
-        _lgReqAt = now;
-        char buf[40];
-        snprintf(buf, sizeof(buf), "{\"getlogo\":\"%s\"}", id);
-        sendLine(buf);
-        return;
-      }
-    }
-
-    // removes logo files no slot uses any more
-    void cleanupLogos() {
-      File dir = WLED_FS.open("/");
-      if (!dir) return;
-      char del[8][24];
-      int nd = 0;
-      for (File f = dir.openNextFile(); f && nd < 8; f = dir.openNextFile()) {
-        const char* name = f.name();
-        if (name[0] == '/') name++;
-        bool isLogo = strncmp(name, "scl_", 4) == 0 && strlen(name) == 16;
-        f.close();
-        if (!isLogo) continue;
-        char id[9];
-        memcpy(id, name + 4, 8);
-        id[8] = 0;
-        bool used = false;
-        for (int k = 0; k < _slotCount && !used; k++) used = strcmp(_slotLogo[k], id) == 0;
-        if (!used) snprintf(del[nd++], sizeof(del[0]), "/%s", name);
-      }
-      dir.close();
-      for (int i = 0; i < nd; i++) WLED_FS.remove(del[i]);
-    }
-
-    // decodes the logo of a slot into _logoSpr; returns true when it can be shown
-    bool loadLogo(int slot) {
-      if (!_logoSprOk || !_slotLogoOn[constrain(slot, 1, MAX_SLOTS) - 1]) return false;
-      const char* id = _slotLogo[constrain(slot, 1, MAX_SLOTS) - 1];
-      if (!id[0]) return false;
-      if (strcmp(id, _logoShown) == 0) return _logoShownOk;
-      strlcpy(_logoShown, id, sizeof(_logoShown));
-      _logoShownOk = false;
-      char p[24];
-      logoFile(id, p, sizeof(p));
-      File f = WLED_FS.open(p, "r");
-      if (!f) return false;
-      size_t len = f.size();
-      uint8_t* buf = (len > 8 && len <= LOGO_MAX_BYTES) ? (uint8_t*)p_malloc(len) : nullptr;
-      if (buf && f.read(buf, len) == len) {
-        _logoSpr.fillSprite(COL_BG);
-        if (buf[0] == 0x89) _logoShownOk = _logoSpr.drawPng(buf, len, 0, 0);
-        else if (buf[0] == 0xFF && buf[1] == 0xD8) _logoShownOk = _logoSpr.drawJpg(buf, len, 0, 0);
-      }
-      f.close();
-      if (buf) p_free(buf);
-      return _logoShownOk;
-    }
-
-    // ---------------------------------------------------------------- screenshot
-    void sendShotChunk() {
-      static char b64[CHUNK_B64 + 1];
-      static char line[CHUNK_B64 + 64];
-      size_t len = _shotLen - _shotOff;
-      if (len > CHUNK_RAW) len = CHUNK_RAW;
-      scaler_dial::b64Encode(_shot + _shotOff, len, b64, sizeof(b64));
-      snprintf(line, sizeof(line), "{\"shot\":{\"n\":%u,\"o\":%u,\"d\":\"%s\"}}", (unsigned)_shotLen, (unsigned)_shotOff, b64);
-      sendLine(line);
-      _shotLast = len;
-      _shotSentAt = millis();
-    }
-
-    // compresses the current screen (the sprite that was pushed last) and starts sending it
-    void startShot() {
-      if (!_canvasOk || _shotActive) return;
-      if (!_shot) _shot = (uint8_t*)p_malloc(scaler_dial::rleMaxSize(DISP_W, DISP_H));
-      if (!_shot) return;
-      _shotLen = scaler_dial::rleEncode565((const uint8_t*)_canvas.getBuffer(), DISP_W, DISP_H, _shot, scaler_dial::rleMaxSize(DISP_W, DISP_H));
-      if (!_shotLen) return;
-      _shotOff = 0;
-      _shotTries = 0;
-      _shotActive = true;
-      sendShotChunk();
-    }
-
-    void handleShotAck(long received) {
-      if (!_shotActive || received != (long)(_shotOff + _shotLast)) return;
-      _shotOff += _shotLast;
-      _shotTries = 0;
-      if (_shotOff >= _shotLen) { _shotActive = false; return; }
-      sendShotChunk();
+    // visible menu entries
+    uint8_t _menu[MI_COUNT];
+    int _menuN = 0;
+    void buildMenu() {
+      _menuN = 0;
+      for (int i = 0; i < MI_COUNT; i++) if (i == MI_BACK || (_items & MENU_BITS[i])) _menu[_menuN++] = (uint8_t)i;
     }
 
     // ---------------------------------------------------------------- input
@@ -682,7 +175,7 @@ class ScalerDialUsermod : public Usermod {
     // ms the knob has been held so far (0 when released or after the long action fired)
     uint32_t heldMs(uint32_t now) const { return (_btnWas && !_longFired) ? now - _btnDownAt : 0; }
 
-    void go(Ui ui, uint32_t now) { _ui = ui; _uiSince = now; _dirty = true; }
+    void go(Ui ui, uint32_t now) { if (ui == Ui::Menu) buildMenu(); _ui = ui; _uiSince = now; _dirty = true; }
 
     void turnBrightness(int det) {
       int step = abs(det) > 1 ? 12 : 5;   // faster when the knob is turned quickly
@@ -691,33 +184,55 @@ class ScalerDialUsermod : public Usermod {
       _dirty = true;
     }
 
-    void scanPresets() {
-      _presetCount = 0;
-      String name;
-      name.reserve(32);
-      for (int id = 1; id <= PRESET_SCAN_MAX_ID && _presetCount < MAX_PRESET_LIST; id++) {
-        name = "";
-        if (!getPresetName(id, name)) continue;
-        _presetId[_presetCount] = id;
-        strlcpy(_presetName[_presetCount], name.c_str(), sizeof(_presetName[_presetCount]));
-        _presetCount++;
-      }
-    }
 
     int listCount() const {
       switch (_listKind) {
-        case ListKind::Fx: return _fxCount;
-        case ListKind::FxColor: return NUM_FX_COLORS;
+        case ListKind::Fx: case ListKind::Fx2: return _fxCount;
+        case ListKind::FxColor: case ListKind::Fx2Color: return NUM_FX_COLORS;
+        case ListKind::Disp: return 10;
         default: return _presetCount;
       }
     }
 
     const char* listItem(int i) const {
+      static const char* const DISP[10] = {"10 %", "20 %", "30 %", "40 %", "50 %", "60 %", "70 %", "80 %", "90 %", "100 %"};
       switch (_listKind) {
-        case ListKind::Fx: return _fxName[i];
-        case ListKind::FxColor: return FX_COLORS[i].name;
+        case ListKind::Fx: case ListKind::Fx2: return _fxName[i];
+        case ListKind::FxColor: case ListKind::Fx2Color: return FX_COLORS[i].name;
+        case ListKind::Disp: return DISP[i];
         default: return _presetName[i];
       }
+    }
+
+    const char* listTitle() const {
+      switch (_listKind) {
+        case ListKind::Fx: return "FX-Effekt";
+        case ListKind::FxColor: return "FX-Farbe";
+        case ListKind::Fx2: return "FX 2 Effekt";
+        case ListKind::Fx2Color: return "FX 2 Farbe";
+        case ListKind::Disp: return "Display";
+        default: return "WLED-Presets";
+      }
+    }
+
+    bool listSwatches() const { return _listKind == ListKind::FxColor || _listKind == ListKind::Fx2Color; }
+
+    // opens a list with the current value selected
+    void openList(ListKind k, uint32_t now) {
+      _listKind = k;
+      _sel = 0;
+      switch (k) {
+        case ListKind::Fx: _sel = constrain((int)_fxMode, 0, max(0, _fxCount - 1)); break;
+        case ListKind::Fx2: _sel = constrain((int)_fx2Mode, 0, max(0, _fxCount - 1)); break;
+        case ListKind::FxColor: for (int i = 0; i < NUM_FX_COLORS; i++) if (FX_COLORS[i].rgb == _fxColor) _sel = i; break;
+        case ListKind::Fx2Color: for (int i = 0; i < NUM_FX_COLORS; i++) if (FX_COLORS[i].rgb == _fx2Color) _sel = i; break;
+        case ListKind::Disp: _sel = constrain((_dispBright + 5) / 10 - 1, 0, 9); break;
+        default:
+          scanPresets();
+          for (int i = 0; i < _presetCount; i++) if (_presetId[i] == currentPreset) _sel = i;
+          break;
+      }
+      go(Ui::List, now);
     }
 
     void handleUi(uint32_t now) {
@@ -770,32 +285,20 @@ class ScalerDialUsermod : public Usermod {
           break;
 
         case Ui::Menu:
-          if (det != 0) { _sel = constrain(_sel + det, 0, NUM_MENU_ITEMS - 1); _uiSince = now; _dirty = true; }
+          if (det != 0) { _sel = constrain(_sel + det, 0, _menuN - 1); _uiSince = now; _dirty = true; }
           if (ev == Btn::Click) {
-            switch (_sel) {
+            switch (_menu[constrain(_sel, 0, _menuN - 1)]) {
               case MI_ONOFF:
                 _on = !_on;
                 sendOn(_on);
                 go(Ui::Home, now);
                 break;
-              case MI_FX:
-                _listKind = ListKind::Fx;
-                _sel = constrain((int)_fxMode, 0, max(0, _fxCount - 1));
-                go(Ui::List, now);
-                break;
-              case MI_FXCOLOR:
-                _listKind = ListKind::FxColor;
-                _sel = 0;
-                for (int i = 0; i < NUM_FX_COLORS; i++) if (FX_COLORS[i].rgb == _fxColor) _sel = i;
-                go(Ui::List, now);
-                break;
-              case MI_PRESETS:
-                scanPresets();
-                _listKind = ListKind::Preset;
-                _sel = 0;
-                for (int i = 0; i < _presetCount; i++) if (_presetId[i] == currentPreset) _sel = i;
-                go(Ui::List, now);
-                break;
+              case MI_FX: openList(ListKind::Fx, now); break;
+              case MI_FXCOLOR: openList(ListKind::FxColor, now); break;
+              case MI_FX2: openList(ListKind::Fx2, now); break;
+              case MI_FX2COLOR: openList(ListKind::Fx2Color, now); break;
+              case MI_PRESETS: openList(ListKind::Preset, now); break;
+              case MI_DISPLAY: openList(ListKind::Disp, now); break;
               case MI_INFO:
                 go(Ui::Info, now);
                 break;
@@ -811,9 +314,14 @@ class ScalerDialUsermod : public Usermod {
           int n = listCount();
           if (det != 0 && n > 0) { _sel = constrain(_sel + det, 0, n - 1); _uiSince = now; _dirty = true; }
           if (ev == Btn::Click && n > 0) {
-            if (_listKind == ListKind::Fx) { _fxMode = _sel; sendFxMode(_sel); }
-            else if (_listKind == ListKind::FxColor) { _fxColor = FX_COLORS[_sel].rgb; sendFxColor(_fxColor); }
-            else applyPreset(_presetId[_sel]);
+            switch (_listKind) {
+              case ListKind::Fx: _fxMode = _sel; sendFxMode(_sel, 0); break;
+              case ListKind::Fx2: _fx2Mode = _sel; sendFxMode(_sel, 1); break;
+              case ListKind::FxColor: _fxColor = FX_COLORS[_sel].rgb; sendFxColor(_fxColor, 0); break;
+              case ListKind::Fx2Color: _fx2Color = FX_COLORS[_sel].rgb; sendFxColor(_fx2Color, 1); break;
+              case ListKind::Disp: _dispBright = (_sel + 1) * 10; sendInt("disp", _dispBright); break;
+              default: applyPreset(_presetId[_sel]); break;
+            }
             go(Ui::Home, now);
           } else if (ev == Btn::Click || ev == Btn::Long) {
             _sel = 0;
@@ -824,16 +332,11 @@ class ScalerDialUsermod : public Usermod {
         }
 
         case Ui::Info:
-          if (ev == Btn::Click || ev == Btn::Long) { _sel = MI_INFO; go(Ui::Menu, now); }
+          if (ev == Btn::Click || ev == Btn::Long) { _sel = 0; for (int i = 0; i < _menuN; i++) if (_menu[i] == MI_INFO) _sel = i; go(Ui::Menu, now); }
           if (now - _uiSince > MENU_TIMEOUT_MS) go(Ui::Home, now);
           break;
       }
 
-      if (_briDirty && now - _lastBriSend >= BRI_SEND_MS) {
-        sendInt("bri", _bri);
-        _lastBriSend = now;
-        _briDirty = false;
-      }
       if (link != _shownLinked) { _shownLinked = link; _dirty = true; }
     }
 
@@ -994,7 +497,7 @@ class ScalerDialUsermod : public Usermod {
         int i = sel + k;
         if (i < 0 || i >= count) continue;
         int y = CY + k * 36;
-        const char* text = (_ui == Ui::Menu) ? MENU_ITEMS[i] : listItem(i);
+        const char* text = (_ui == Ui::Menu) ? MENU_NAMES[_menu[i]] : listItem(i);
         bool isSel = (k == 0);
         if (isSel) {
           d.fillRoundRect(28, y - 16, 184, 32, 10, _menuColor);
@@ -1042,11 +545,8 @@ class ScalerDialUsermod : public Usermod {
       switch (_ui) {
         case Ui::Home: drawHome(d, now); break;
         case Ui::SlotSelect: drawSlotSelect(d); break;
-        case Ui::Menu: drawList(d, "Menue", NUM_MENU_ITEMS, _sel, false); break;
-        case Ui::List:
-          drawList(d, _listKind == ListKind::Fx ? "FX-Effekt" : _listKind == ListKind::FxColor ? "FX-Farbe" : "WLED-Presets",
-                   listCount(), _sel, _listKind == ListKind::FxColor);
-          break;
+        case Ui::Menu: drawList(d, "Menue", _menuN, _sel, false); break;
+        case Ui::List: drawList(d, listTitle(), listCount(), _sel, listSwatches()); break;
         case Ui::Info: drawInfo(d, now); break;
         case Ui::Bri: drawBriGauge(d); break;
       }
@@ -1068,8 +568,7 @@ class ScalerDialUsermod : public Usermod {
         _enabled = false;
         return;
       }
-      _doc = new DynamicJsonDocument(4096);
-      _tcpRxSb = xStreamBufferCreate(8192, 1);   // cfg with 8 slots and the FX names needs about 1.5 KB
+      linkSetup();
 
       pinMode(ENC_PIN_A, INPUT_PULLUP);
       pinMode(ENC_PIN_B, INPUT_PULLUP);
@@ -1098,61 +597,11 @@ class ScalerDialUsermod : public Usermod {
     void loop() override {
       if (!_enabled) return;
       uint32_t now = millis();
-      readLink(now);
-      wifiLink(now);
-      updateVia(now);
-
-      if (_pendSlot >= 1) { _slot = _pendSlot; sendInt("slot", _pendSlot); _pendSlot = -1; _dirty = true; }
-      if (_pendBri >= 0) { _bri = _pendBri; sendInt("bri", _pendBri); _pendBri = -1; _dirty = true; }
-      if (_pendOn >= 0) { _on = _pendOn; sendOn(_pendOn); _pendOn = -1; _dirty = true; }
-
-      if (now - _lastTx >= PING_MS) {
-        if (_haveCfg && linked(now)) sendLine("{\"ping\":1}");
-        else sendHello();
-      }
-      if (!linked(now)) {
-        _haveCfg = false;   // ask for the configuration again after a reconnect
-        _shotActive = false;
-        if (_lgReq[0]) abortLogo();
-      } else if (_haveCfg) {
-        if (_cleanupDue) { _cleanupDue = false; cleanupLogos(); }
-        if (!_shotActive) requestLogos(now);
-      }
-      if (_shotActive && now - _shotSentAt > CHUNK_TIMEOUT_MS) {
-        if (++_shotTries > 5) _shotActive = false;
-        else sendShotChunk();
-      }
+      linkLoop(now);
 
       if (!_lcdOk) return;
       handleUi(now);
       if (_dirty && now - _lastDraw >= MIN_DRAW_MS) render(now);
-    }
-
-    // "scaler":{"slot":2,"bri":200,"on":true} in the WLED JSON API or in a preset
-    void readFromJsonState(JsonObject& root) override {
-      if (!_enabled) return;
-      JsonObject s = root[F("scaler")];
-      if (s.isNull()) return;
-      int slot = s[F("slot")] | -1;
-      if (slot >= 1 && slot <= MAX_SLOTS) _pendSlot = slot;
-      int bri = s[F("bri")] | -1;
-      if (bri >= 0 && bri <= 255) _pendBri = bri;
-      if (s[F("on")].is<bool>()) _pendOn = s[F("on")].as<bool>() ? 1 : 0;
-    }
-
-    void addToJsonInfo(JsonObject& root) override {
-      JsonObject user = root["u"];
-      if (user.isNull()) user = root.createNestedObject("u");
-      JsonArray arr = user.createNestedArray(F("Scaler"));
-      uint32_t now = millis();
-      if (!_enabled) { arr.add(F("aus")); return; }
-      if (linked(now)) {
-        arr.add(_mainIp[0] ? _mainIp : "verbunden");
-        arr.add(_via == VIA_USB ? F(" per USB") : F(" per WLAN"));
-        arr.add(_ddp ? F(" (WLED-Daten ok)") : F(" (keine WLED-Daten)"));
-      } else {
-        arr.add(_wifiErr ? _wifiErr : "nicht verbunden");
-      }
     }
 
     void addToConfig(JsonObject& root) override {
@@ -1160,9 +609,7 @@ class ScalerDialUsermod : public Usermod {
       top[FPSTR(_enabledStr)] = _enabled;
       top[FPSTR(_encDirStr)] = _encDir;
       top[FPSTR(_encCountsStr)] = _encCounts;
-      top[F("wifiLink")] = _wifiLink;
-      top[F("controller")] = _cfgHost;
-      top[F("pairCode")] = _pairCode;
+      linkAddConfig(top);
     }
 
     bool readFromConfig(JsonObject& root) override {
@@ -1175,24 +622,14 @@ class ScalerDialUsermod : public Usermod {
       configComplete &= getJsonValue(top[FPSTR(_encCountsStr)], counts, 4);
       _encDir = dir < 0 ? -1 : 1;
       _encCounts = (counts == 2) ? 2 : 4;
-      configComplete &= getJsonValue(top[F("wifiLink")], _wifiLink, true);
-      configComplete &= getJsonValue(top[F("controller")], _cfgHost, String("scaler"));
-      configComplete &= getJsonValue(top[F("pairCode")], _pairCode, String(""));
-      _cfgHost.trim();
-      _pairCode.trim();
-      if (!_cfgHost.length()) _cfgHost = "scaler";
-      _wifiErr = nullptr;
-      _tcpBackoff = 3000;
-      if (_tcpUp || _tcpBusy) tcpClose();     // reconnect with the new settings
+      configComplete &= linkReadConfig(top);
       return configComplete;
     }
 
     void appendConfigData(Print& settingsScript) override {
       settingsScript.print(F("addInfo('ScalerDial:encDir',1,'1 or -1 (reverse knob)');"));
       settingsScript.print(F("addInfo('ScalerDial:encCounts',1,'2 or 4 counts per detent');"));
-      settingsScript.print(F("addInfo('ScalerDial:wifiLink',1,'link over WLAN when USB is not connected');"));
-      settingsScript.print(F("addInfo('ScalerDial:controller',1,'name or IP of the main controller');"));
-      settingsScript.print(F("addInfo('ScalerDial:pairCode',1,'pairing code from the main controller web UI (System)');"));
+      linkConfigInfo(settingsScript, "ScalerDial");
     }
 };
 
@@ -1203,4 +640,5 @@ const char ScalerDialUsermod::_encCountsStr[] PROGMEM = "encCounts";
 
 static ScalerDialUsermod scalerDial;
 REGISTER_USERMOD(scalerDial);
+#endif  // SCALER_PANEL
 // AI: end
