@@ -12,6 +12,19 @@ WLED usermod for the round Nextion ONX2424G013 dial when it is used as the contr
   code shown in the main controller's web UI (System → Dial per WLAN). When USB is connected, USB is used.
 - Display and knob show the active program slot of the main controller and control its master brightness.
 
+## Touch panels
+
+The same usermod folder also builds the touch panel firmware for the OpenNextion ONX3248G035 (3.5", env
+`scaler_panel_35`) and ONX2432G028 (2.8", env `scaler_panel_28`), selected with `-D SCALER_PANEL=35/28`
+(`scaler_panel.cpp`, display and touch in `panel_display.h`). WLED runs on the panel like on the dial; the link to
+the main controller is WLAN only (the USB-C port is a CH340K UART bridge). The shared link code is in `scaler_link.h`.
+
+Pins (from the OpenNextion ESP-IDF board examples): LCD SPI SCLK 5, MOSI 1, CS 2, DC 3, backlight 6;
+I2C SDA 8 / SCL 7 with PCF8574 expander 0x38 (LCD reset, charge signal) and CST826 touch 0x15; battery on GPIO4.
+
+Panel settings (usermod "ScalerPanel"): `controller`, `pairCode`, `wifiLink` as for the dial, plus `invert` and
+`bgr` (panel colours, reboot) and `touchFix` (+1 mirror X, +2 mirror Y, +4 swap) in case touch and display do not match.
+
 ## Build
 
 ```
