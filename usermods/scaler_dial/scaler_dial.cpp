@@ -335,7 +335,7 @@ class ScalerDialUsermod : public Usermod {
 
     // ---------------------------------------------------------------- link over WLAN
     void tcpClose() {
-      if (_tcp) _tcp->close(true);
+      if (_tcp) _tcp->close();
       _tcpUp = false;
     }
 
@@ -363,7 +363,7 @@ class ScalerDialUsermod : public Usermod {
             _mainPort = d[F("scaler")][F("port")] | 4050;
           }
         }
-      } else if (sz > 0) _udp.flush();
+      } else if (sz > 0) _udp.clear();
       if (_tcpUp || _tcpBusy || (uint32_t)_mainAddr == 0 || now - _tcpTryAt < _tcpBackoff) return;
       _tcpTryAt = now;
       if (!_tcp) {
