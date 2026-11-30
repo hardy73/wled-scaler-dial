@@ -32,7 +32,7 @@ using namespace scaler_dial;
 
 constexpr int MAX_SLOTS = 8;
 constexpr int SLOT_NAME_LEN = 20;
-constexpr int MAX_FX = 24;
+constexpr int MAX_FX = 32;
 constexpr int FX_NAME_MAX = 15;
 constexpr int MAX_PRESET_LIST = 16;
 constexpr int PRESET_SCAN_MAX_ID = 100;
