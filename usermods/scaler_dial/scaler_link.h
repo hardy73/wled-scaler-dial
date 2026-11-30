@@ -165,6 +165,8 @@ class ScalerLinkUsermod : public Usermod {
     // device specific
     virtual const char* devType() const = 0;        // "dial", "panel28", "panel35"
     virtual LGFX_Sprite* shotCanvas() = 0;          // sprite with the current screen, nullptr = none
+    virtual bool usbLinkAllowed() const { return true; }   // touch panels: USB is a UART bridge, link only over WLAN
+    uint16_t _logoGen = 0;                          // counts changes of logos (cfg, new files) for caches
 
     // ---------------------------------------------------------------- link
     bool linked(uint32_t now) const { return _via != VIA_NONE && _lastRx != 0 && now - _lastRx < LINK_TIMEOUT_MS; }
@@ -180,7 +182,7 @@ class ScalerLinkUsermod : public Usermod {
 
     // line to the main controller over the active link; while not linked, to both (hello)
     void sendLine(const char* line) {
-      if (_via != VIA_WIFI) { Serial.print(line); Serial.print('\n'); }
+      if (_via != VIA_WIFI && usbLinkAllowed()) { Serial.print(line); Serial.print('\n'); }
       if (_via != VIA_USB) tcpSend(line);
       _lastTx = millis();
     }
@@ -229,7 +231,7 @@ class ScalerLinkUsermod : public Usermod {
     }
 
     void readLink(uint32_t now) {
-      while (Serial.available() > 0) {
+      while (usbLinkAllowed() && Serial.available() > 0) {
         int c = Serial.read();
         if (c < 0) break;
         feedChar(c, _rx, _rxLen, _rxOverflow, now, VIA_USB);
@@ -279,13 +281,13 @@ class ScalerLinkUsermod : public Usermod {
         _tcp = new AsyncClient();
         _tcp->setNoDelay(true);
         _tcp->onConnect([](void* arg, AsyncClient*) {
-          auto* self = (ScalerDialUsermod*)arg;
+          auto* self = (ScalerLinkUsermod*)arg;
           self->_tcpUp = true; self->_tcpBusy = false; self->_tcpBackoff = 3000;
         }, this);
-        _tcp->onDisconnect([](void* arg, AsyncClient*) { auto* self = (ScalerDialUsermod*)arg; self->_tcpUp = false; self->_tcpBusy = false; }, this);
-        _tcp->onError([](void* arg, AsyncClient*, int8_t) { auto* self = (ScalerDialUsermod*)arg; self->_tcpUp = false; self->_tcpBusy = false; }, this);
+        _tcp->onDisconnect([](void* arg, AsyncClient*) { auto* self = (ScalerLinkUsermod*)arg; self->_tcpUp = false; self->_tcpBusy = false; }, this);
+        _tcp->onError([](void* arg, AsyncClient*, int8_t) { auto* self = (ScalerLinkUsermod*)arg; self->_tcpUp = false; self->_tcpBusy = false; }, this);
         _tcp->onData([](void* arg, AsyncClient*, void* data, size_t len) {
-          auto* self = (ScalerDialUsermod*)arg;
+          auto* self = (ScalerLinkUsermod*)arg;
           if (self->_tcpRxSb) xStreamBufferSend(self->_tcpRxSb, data, len, 0);   // full: dropped, transfers retry
         }, this);
       }
@@ -375,7 +377,8 @@ class ScalerLinkUsermod : public Usermod {
         strlcpy(_mainIp, cfg[F("ip")] | (const char*)_mainIp, sizeof(_mainIp));
         _haveCfg = true;
         _cleanupDue = true;
-        _logoShown[0] = 0;   // re-check the shown logo
+        _logoShown[0] = 0;
+        _logoGen++;   // re-check the shown logo
         _dirty = true;
       }
 
@@ -460,6 +463,7 @@ class ScalerLinkUsermod : public Usermod {
         WLED_FS.rename("/scl_tmp", p);
         _lgReq[0] = 0;
         _logoShown[0] = 0;
+        _logoGen++;
         _dirty = true;
       }
     }

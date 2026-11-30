@@ -1,4 +1,4 @@
-name: Scaler Dial Build
+name: Scaler Dial and Panel Build
 
 # Builds WLED with the scaler_dial usermod for the Nextion ONX2424G013 dial.
 on:
@@ -11,8 +11,18 @@ env:
 
 jobs:
   build:
-    name: Build scaler_dial
+    name: Build ${{ matrix.env }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - env: scaler_dial
+            artifact: scaler-dial-firmware
+          - env: scaler_panel_35
+            artifact: scaler-panel-35-firmware
+          - env: scaler_panel_28
+            artifact: scaler-panel-28-firmware
     steps:
     - uses: actions/checkout@v4
     - name: Set up Node.js
@@ -27,8 +37,8 @@ jobs:
         path: |
           ~/.platformio/.cache
           ~/.buildcache
-        key: pio-scaler-dial-${{ hashFiles('platformio.ini', 'usermods/scaler_dial/**') }}
-        restore-keys: pio-scaler-dial-
+        key: pio-${{ matrix.env }}-${{ hashFiles('platformio.ini', 'usermods/scaler_dial/**') }}
+        restore-keys: pio-${{ matrix.env }}-
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
@@ -39,16 +49,16 @@ jobs:
     - name: Use the dial build environment
       run: cp usermods/scaler_dial/platformio_override.ini platformio_override.ini
     - name: Build firmware
-      run: pio run -e scaler_dial
+      run: pio run -e ${{ matrix.env }}
     - name: Collect binaries
       run: |
         mkdir -p out
-        cp .pio/build/scaler_dial/firmware.bin out/scaler_dial_update.bin
-        cp .pio/build/scaler_dial/bootloader.bin out/ || true
-        cp .pio/build/scaler_dial/partitions.bin out/ || true
+        cp .pio/build/${{ matrix.env }}/firmware.bin out/${{ matrix.env }}_update.bin
+        cp .pio/build/${{ matrix.env }}/bootloader.bin out/ || true
+        cp .pio/build/${{ matrix.env }}/partitions.bin out/ || true
         ls build_output/release/*.bin 2>/dev/null && cp build_output/release/*.bin out/ || true
         cp usermods/scaler_dial/flash_readme.txt out/ || true
     - uses: actions/upload-artifact@v4
       with:
-        name: scaler-dial-firmware
+        name: ${{ matrix.artifact }}
         path: out/
