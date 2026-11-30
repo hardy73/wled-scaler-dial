@@ -9,7 +9,7 @@
 //   List     FX effects (FX 1 / FX 2) or WLED presets, scrolled by dragging
 //   Colors   10 FX colours
 //   Info     addresses, link, WLAN, WLED data
-//   Display  display brightness, dark / light design, turn by 90 degrees clockwise
+//   Display  display brightness, design (dark, light, dark subtle, light subtle), turn by 90 degrees clockwise
 // The screen dims after the time set in the web UI; the first touch only wakes it up.
 #ifdef SCALER_PANEL
 #include "scaler_link.h"
@@ -26,9 +26,16 @@ constexpr uint32_t BAT_READ_MS = 5000;
 constexpr int TAP_MOVE = 12;           // more movement than this (px) is a drag, not a tap
 constexpr uint8_t DIM_LEVEL = 12;      // backlight while dimmed (0..255)
 
-struct Theme { uint32_t bg, card, card2, text, dim, line; };
-const Theme DARK  = {0x0D0F13, 0x1B1F27, 0x2A2F39, 0xE9ECF1, 0x8D96A5, 0x272C35};
-const Theme LIGHT = {0xEEF0F3, 0xFFFFFF, 0xDDE1E7, 0x15181D, 0x667080, 0xCDD2D9};
+// mono: "subtle" designs use only grey tones from black to white; accent replaces the menu colour, slot colours,
+// green and red (the colour choice page and logos keep their colours)
+struct Theme { uint32_t bg, card, card2, text, dim, line, accent; bool mono; };
+const Theme THEMES[4] = {
+  {0x0D0F13, 0x1B1F27, 0x2A2F39, 0xE9ECF1, 0x8D96A5, 0x272C35, 0, false},          // 0 dark
+  {0xEEF0F3, 0xFFFFFF, 0xDDE1E7, 0x15181D, 0x667080, 0xCDD2D9, 0, false},          // 1 light
+  {0x000000, 0x181818, 0x2C2C2C, 0xEEEEEE, 0x8C8C8C, 0x242424, 0xC8C8C8, true},    // 2 dark subtle
+  {0xF4F4F4, 0xFFFFFF, 0xDCDCDC, 0x111111, 0x707070, 0xCFCFCF, 0x3A3A3A, true},    // 3 light subtle
+};
+const char* const THEME_NAMES[4] = {"Dunkel", "Hell", "Dunkel dezent", "Hell dezent"};
 constexpr uint32_t COL_RED = 0xEF5B5B, COL_GREEN = 0x35C26B;
 
 enum MenuItem { MI_ONOFF, MI_FX, MI_FXCOLOR, MI_FX2, MI_FX2COLOR, MI_PRESETS, MI_INFO, MI_DISPLAY, MI_COUNT };
@@ -90,7 +97,8 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
     uint16_t _thumbGen[MAX_SLOTS] = {};
     char _thumbId[MAX_SLOTS][9] = {};
     bool _thumbOk[MAX_SLOTS] = {};
-    int _thumbSize = 0;
+    int _thumbSz[MAX_SLOTS] = {};
+    uint32_t _thumbBg[MAX_SLOTS] = {};
 
     static const char _name[];
 
@@ -98,7 +106,11 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
     LGFX_Sprite* shotCanvas() override { return _canvasOk ? &_canvas : nullptr; }
     bool usbLinkAllowed() const override { return false; }
 
-    const Theme& th() const { return _theme ? LIGHT : DARK; }
+    const Theme& th() const { return THEMES[_theme & 3]; }
+    uint32_t acc() const { return th().mono ? th().accent : _menuColor; }                      // accent colour
+    uint32_t good(bool ok) const { return th().mono ? (ok ? th().text : th().dim) : (ok ? COL_GREEN : COL_RED); }
+    uint32_t warn() const { return th().mono ? th().text : COL_RED; }
+    uint32_t slotCol(int k, bool active) const { return th().mono ? (active ? th().text : th().dim) : _slotColor[k]; }
     int sc(int v) const { return (int)(v * S + 0.5f); }
 
     // ---------------------------------------------------------------- layout (shared by drawing and touch)
@@ -169,10 +181,18 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
     }
     // Display page: rows with the label left of the control (landscape) or above it (upright)
     int dispLabelW() const { return portrait() ? 0 : sc(150); }
-    int dispRowY(int i) const { return portrait() ? barH() + sc(48) + i * sc(96) : barH() + sc(34) + i * sc(74); }
+    int dispRowY(int i) const {          // 0 brightness, 1 design (two rows of buttons), 2 rotation
+      int lab = portrait() ? sc(36) : sc(14), y = barH() + (portrait() ? sc(40) : sc(14));
+      if (i >= 1) y += sc(44) + lab;
+      if (i >= 2) y += 2 * sc(42) + sc(8) + lab;
+      return y;
+    }
     Rect dispSlider() const { return {pad() + dispLabelW(), dispRowY(0), W - 2 * pad() - dispLabelW(), sc(44)}; }
-    Rect themeBtn(int t) const { int w = (W - 2 * pad() - dispLabelW() - sc(10)) / 2; return {pad() + dispLabelW() + t * (w + sc(10)), dispRowY(1), w, sc(48)}; }
-    Rect rotBtn() const { return {pad() + dispLabelW(), dispRowY(2), W - 2 * pad() - dispLabelW(), sc(48)}; }
+    Rect themeBtn(int t) const {
+      int w = (W - 2 * pad() - dispLabelW() - sc(10)) / 2;
+      return {pad() + dispLabelW() + (t & 1) * (w + sc(10)), dispRowY(1) + (t >> 1) * sc(50), w, sc(42)};
+    }
+    Rect rotBtn() const { return {pad() + dispLabelW(), dispRowY(2), W - 2 * pad() - dispLabelW(), sc(44)}; }
 
     void go(Scr s, uint32_t now) {
       if (s == Scr::Menu) buildMenu();
@@ -316,7 +336,7 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
           break;
         case Scr::Display:
           if (backBtn().hit(x, y)) { go(Scr::Menu, now); return; }
-          for (int t = 0; t < 2; t++)
+          for (int t = 0; t < 4; t++)
             if (themeBtn(t).hit(x, y) && _theme != t) { _theme = t; sendInt("theme", t); _dirty = true; }
           if (rotBtn().hit(x, y)) { _rot = (_rot + 1) & 3; sendInt("rot", _rot); _dirty = true; }
           break;
@@ -397,43 +417,42 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
         snprintf(s, sizeof(s), "Scaler %s", _mainHost[0] ? _mainHost : "");
         text(d, s, pad(), y, t.dim, fSmall(), middle_left);
         if (W >= 400) {
-          d.fillCircle(W / 2 - sc(60), y, sc(4), _ddp ? COL_GREEN : COL_RED);
+          d.fillCircle(W / 2 - sc(60), y, sc(4), good(_ddp));
           text(d, _ddp ? "WLED-Daten" : "keine WLED-Daten", W / 2 - sc(50), y, t.dim, fSmall(), middle_left);
         } else {
-          d.fillCircle(menuBtn().x - sc(_batPct >= 0 ? 64 : 8), y, sc(4), _ddp ? COL_GREEN : COL_RED);   // WLED data: dot only
+          d.fillCircle(menuBtn().x - sc(_batPct >= 0 ? 64 : 8), y, sc(4), good(_ddp));   // WLED data: dot only
         }
       } else {
         const char* why = _wifiErr ? _wifiErr : !_pairCode.length() ? "Kopplungscode fehlt" : !WLED_CONNECTED ? "kein WLAN" : "suche Steuerung ...";
-        text(d, why, pad(), y, COL_RED, fSmall(), middle_left);
+        text(d, why, pad(), y, warn(), fSmall(), middle_left);
       }
       int x = menuBtn().x;
       if (_batPct >= 0) {
         snprintf(s, sizeof(s), "%s%d%%", _charging ? "+" : "", _batPct);
-        text(d, s, x - sc(8), y, _batPct < 15 && !_charging ? COL_RED : t.dim, fSmall(), middle_right);
+        text(d, s, x - sc(8), y, _batPct < 15 && !_charging ? warn() : t.dim, fSmall(), middle_right);
       }
       int mx = x + sc(40), mw = sc(22);   // menu icon: three lines
       for (int i = -1; i <= 1; i++) d.fillRoundRect(mx - mw / 2, y + i * sc(7) - sc(1), mw, sc(3), sc(1), t.text);
     }
 
-    // logo of a slot scaled into a thumbnail sprite (cached until the logo changes)
-    bool thumb(int slot, int size) {
+    // logo of a slot scaled into a thumbnail sprite on the tile colour (transparent PNG areas show the tile);
+    // cached per slot until logo, size or design change
+    bool thumb(int slot, int size, uint32_t bg) {
       int i = slot - 1;
       const char* id = _slotLogo[i];
       if (!_slotLogoOn[i] || !id[0]) return false;
-      if (size != _thumbSize) { for (int k = 0; k < MAX_SLOTS; k++) { _thumb[k].deleteSprite(); _thumbId[k][0] = 0; } _thumbSize = size; }
-      if (strcmp(_thumbId[i], id) == 0 && _thumbGen[i] == _logoGen) return _thumbOk[i];
+      if (strcmp(_thumbId[i], id) == 0 && _thumbGen[i] == _logoGen && _thumbSz[i] == size && _thumbBg[i] == bg) return _thumbOk[i];
       strlcpy(_thumbId[i], id, sizeof(_thumbId[i]));
       _thumbGen[i] = _logoGen;
+      _thumbBg[i] = bg;
       _thumbOk[i] = false;
-      if (!loadLogo(slot)) return false;
+      if (_thumbSz[i] != size) { _thumb[i].deleteSprite(); _thumbSz[i] = size; }
       _thumb[i].setPsram(true);
       _thumb[i].setColorDepth(16);
-      if (!_thumb[i].getBuffer() && !_thumb[i].createSprite(size, size)) return false;
-      _thumb[i].fillSprite(0);
-      float z = size / 240.0f;
-      _logoSpr.pushRotateZoom(&_thumb[i], size / 2.0f, size / 2.0f, 0, z, z);
-      _thumbOk[i] = true;
-      return true;
+      if (!_thumb[i].getBuffer() && !_thumb[i].createSprite(size, size)) { _thumbSz[i] = 0; return false; }
+      _thumb[i].fillSprite(_thumb[i].color888(bg >> 16, (bg >> 8) & 255, bg & 255));
+      _thumbOk[i] = drawLogoFile(id, &_thumb[i], size / 240.0f);
+      return _thumbOk[i];
     }
 
     // slot name in the largest font that fits the tile (one line); cut with ".." if even the smallest is too wide
@@ -457,7 +476,7 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
         int slot = k + 1;
         Rect r = tileRect(k);
         bool active = slot == _slot && link;
-        uint32_t col = _slotColor[k];
+        uint32_t col = slotCol(k, active);
         int rad = sc(10);
         d.fillRoundRect(r.x, r.y, r.w, r.h, rad, t.card);
         if (active) { for (int b = 0; b < sc(3); b++) d.drawRoundRect(r.x + b, r.y + b, r.w - 2 * b, r.h - 2 * b, rad - b, col); }
@@ -466,11 +485,13 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
         char num[6];
         if (!nm[0]) { snprintf(num, sizeof(num), "%d", slot); nm = num; }
         int inner = r.h - sc(22);                       // below the colour bar
-        int ts = min(tileRect(0).w - sc(16), inner - sc(30));   // same logo size on all tiles (first row is the narrowest)
-        if (ts > sc(30) && thumb(slot, ts)) {           // logo with the name below
-          int y0 = r.y + sc(18) + (inner - sc(26) - ts) / 2;
+        // logo with the name below, or (name off) the logo as large as the tile allows
+        int ts = _logoText ? min(tileRect(0).w - sc(16), inner - sc(30))   // same size on all tiles (first row is the narrowest)
+                           : min(r.w - sc(12), inner - sc(6));
+        if (ts > sc(30) && thumb(slot, ts, t.card)) {
+          int y0 = _logoText ? r.y + sc(18) + (inner - sc(26) - ts) / 2 : r.y + sc(18) + (inner - sc(4) - ts) / 2;
           _thumb[k].pushSprite(&d, r.x + (r.w - ts) / 2, y0);
-          textFit(d, nm, r.x + r.w / 2, r.y + r.h - sc(16), r.w - sc(14), link ? t.text : t.dim, active ? fBold() : fSmall(), middle_center);
+          if (_logoText) textFit(d, nm, r.x + r.w / 2, r.y + r.h - sc(16), r.w - sc(14), link ? t.text : t.dim, active ? fBold() : fSmall(), middle_center);
         } else {                                        // name as large as the tile allows
           tileName(d, nm, r, link ? t.text : t.dim, active);
         }
@@ -479,18 +500,18 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       Rect b = briRect();
       d.fillRoundRect(b.x, b.y, b.w, b.h, b.h / 2, t.card);
       int fw = b.h + (b.w - b.h) * _bri / 255;
-      d.fillRoundRect(b.x, b.y, fw, b.h, b.h / 2, link ? (_on ? _menuColor : t.card2) : t.card2);
+      d.fillRoundRect(b.x, b.y, fw, b.h, b.h / 2, link ? (_on ? acc() : t.card2) : t.card2);
       char s[24];
       snprintf(s, sizeof(s), "Helligkeit %d %%", (_bri * 100 + 127) / 255);
-      text(d, s, b.x + sc(20), b.y + b.h / 2 + sc(1), link && _on ? textOn(_menuColor) : t.text, fSmall(), middle_left);
+      text(d, s, b.x + sc(20), b.y + b.h / 2 + sc(1), link && _on ? textOn(acc()) : t.text, fSmall(), middle_left);
       Rect p = powerRect();
-      d.fillRoundRect(p.x, p.y, p.w, p.h, p.h / 2, _on && link ? _menuColor : t.card);
-      uint32_t pc = _on && link ? textOn(_menuColor) : t.dim;
+      d.fillRoundRect(p.x, p.y, p.w, p.h, p.h / 2, _on && link ? acc() : t.card);
+      uint32_t pc = _on && link ? textOn(acc()) : t.dim;
       int cx = p.x + p.w / 2, cy = p.y + p.h / 2, rr = sc(12);   // power symbol
       d.fillArc(cx, cy, rr - sc(3), rr, 300, 360, pc);
       d.fillArc(cx, cy, rr - sc(3), rr, 0, 240, pc);
       d.fillRect(cx - sc(1), cy - rr - sc(2), sc(3), rr, pc);
-      if (!_on && link) text(d, "AUS", b.x + b.w - sc(16), b.y + b.h / 2 + sc(1), COL_RED, fSmall(), middle_right);
+      if (!_on && link) text(d, "AUS", b.x + b.w - sc(16), b.y + b.h / 2 + sc(1), warn(), fSmall(), middle_right);
     }
 
     void drawMenu(LovyanGFX& d, uint32_t now) {
@@ -500,10 +521,10 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
         Rect r = menuRect(i);
         d.fillRoundRect(r.x, r.y, r.w, r.h, sc(10), t.card);
         int it = _menu[i];
-        uint32_t mark = _menuColor;
-        if (it == MI_FXCOLOR) mark = _fxColor;
-        if (it == MI_FX2COLOR) mark = _fx2Color;
-        if (it == MI_ONOFF) mark = _on ? COL_GREEN : COL_RED;
+        uint32_t mark = acc();
+        if (it == MI_FXCOLOR && !t.mono) mark = _fxColor;
+        if (it == MI_FX2COLOR && !t.mono) mark = _fx2Color;
+        if (it == MI_ONOFF) mark = good(_on);
         d.fillCircle(r.x + r.w / 2, r.y + r.h / 2 - sc(14), sc(8), mark);
         textFit(d, MENU_NAMES[it], r.x + r.w / 2, r.y + r.h / 2 + sc(16), r.w - sc(10), t.text, fSmall(), middle_center);
       }
@@ -519,7 +540,7 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
         Rect r = listRect(i);
         if (r.y + r.h < barH() || r.y > H) continue;
         d.fillRoundRect(r.x, r.y, r.w, r.h, sc(8), i == cur ? t.card2 : t.card);
-        if (i == cur) d.fillRoundRect(r.x, r.y, sc(5), r.h, sc(2), _menuColor);
+        if (i == cur) d.fillRoundRect(r.x, r.y, sc(5), r.h, sc(2), acc());
         textFit(d, listItem(i), r.x + sc(14), r.y + r.h / 2 + sc(1), r.w - sc(22), t.text, fSmall(), middle_left);
       }
       d.clearClipRect();
@@ -562,11 +583,11 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
         snprintf(v, sizeof(v), "%s  %s  per WLAN", _mainIp[0] ? _mainIp : "-", _mainHost);
         row("Steuerung", v, t.text);
       } else {
-        row("Steuerung", _wifiErr ? _wifiErr : "keine Verbindung", COL_RED);
+        row("Steuerung", _wifiErr ? _wifiErr : "keine Verbindung", warn());
       }
       if (WLED_CONNECTED) { snprintf(v, sizeof(v), "%s  %d dBm", WiFi.SSID().c_str(), WiFi.RSSI()); row("WLAN", v, t.text); }
-      else row("WLAN", "nicht verbunden", COL_RED);
-      row("WLED-Daten", _ddp ? "kommen an" : "keine", _ddp ? COL_GREEN : COL_RED);
+      else row("WLAN", "nicht verbunden", warn());
+      row("WLED-Daten", _ddp ? "kommen an" : "keine", good(_ddp));
       if (_batPct >= 0) { snprintf(v, sizeof(v), "%d %%%s", _batPct, _charging ? " (laedt)" : ""); row("Akku", v, t.text); }
       snprintf(v, sizeof(v), "WLED %s  Scaler-Panel 1", versionString);
       row("Firmware", v, t.text);
@@ -583,16 +604,16 @@ class ScalerPanelUsermod : public ScalerLinkUsermod {
       label("Helligkeit", r);
       d.fillRoundRect(r.x, r.y, r.w, r.h, r.h / 2, t.card);
       int fw = r.h + (r.w - r.h) * (_dispBright - 10) / 90;
-      d.fillRoundRect(r.x, r.y, fw, r.h, r.h / 2, _menuColor);
+      d.fillRoundRect(r.x, r.y, fw, r.h, r.h / 2, acc());
       char s[48];
       snprintf(s, sizeof(s), "%d %%", _dispBright);
-      text(d, s, r.x + sc(18), r.y + r.h / 2 + sc(1), textOn(_menuColor), fSmall(), middle_left);
-      label("Design", themeBtn(0));
-      for (int k = 0; k < 2; k++) {
+      text(d, s, r.x + sc(18), r.y + r.h / 2 + sc(1), textOn(acc()), fSmall(), middle_left);
+      { Rect l = themeBtn(0); if (!portrait()) l.h = sc(92); label("Design", l); }
+      for (int k = 0; k < 4; k++) {
         Rect b = themeBtn(k);
         bool sel = _theme == k;
-        d.fillRoundRect(b.x, b.y, b.w, b.h, sc(10), sel ? _menuColor : t.card);
-        text(d, k ? "Hell" : "Dunkel", b.x + b.w / 2, b.y + b.h / 2 + sc(1), sel ? textOn(_menuColor) : t.text, fSmall());
+        d.fillRoundRect(b.x, b.y, b.w, b.h, sc(10), sel ? acc() : t.card);
+        textFit(d, THEME_NAMES[k], b.x + b.w / 2, b.y + b.h / 2 + sc(1), b.w - sc(8), sel ? textOn(acc()) : t.text, fSmall(), middle_center);
       }
       Rect rb = rotBtn();
       label("Ausrichtung", rb);

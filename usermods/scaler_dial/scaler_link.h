@@ -113,7 +113,8 @@ class ScalerLinkUsermod : public Usermod {
     uint8_t _ctlMode = 0;   // 0: turn = brightness, press = slot, 1 s = menu | 1: turn + press = slot, 1 s = brightness, 5 s = menu
                             // 2: turn = slot directly, press toggles slot/brightness, 5 s = menu
     uint16_t _items = DI_DEFAULT;   // menu items enabled in the main controller's web UI
-    uint8_t _theme = 0;              // panel: 0 dark, 1 light
+    uint8_t _theme = 0;              // panel: 0 dark, 1 light, 2 dark subtle, 3 light subtle (grey tones only)
+    bool _logoText = true;           // panel: slot name below the logo (off: logo as large as possible)
     uint8_t _rot = 0;                // panel: quarter turns clockwise from landscape (0..3)
     uint16_t _dimSec = 60;           // panel: seconds until dimming, 0 = never
     uint8_t _fxCount = 0;
@@ -358,7 +359,8 @@ class ScalerLinkUsermod : public Usermod {
         int ctl = cfg[F("ctl")] | (int)_ctlMode;
         _ctlMode = constrain(ctl, 0, 2);
         _items = cfg[F("items")] | (int)_items;
-        _theme = constrain((int)(cfg[F("theme")] | (int)_theme), 0, 1);
+        _theme = constrain((int)(cfg[F("theme")] | (int)_theme), 0, 3);
+        _logoText = cfg[F("lt")] | true;
         if (cfg[F("rot")].is<bool>()) _rot = cfg[F("rot")].as<bool>() ? 2 : 0;
         else _rot = constrain((int)(cfg[F("rot")] | (int)_rot), 0, 3);
         _dimSec = cfg[F("dim")] | (int)_dimSec;
@@ -513,6 +515,24 @@ class ScalerLinkUsermod : public Usermod {
       for (int i = 0; i < nd; i++) WLED_FS.remove(del[i]);
     }
 
+    // draws a logo file (PNG or JPG, 240x240) scaled onto dst at 0,0; PNG transparency blends with what dst holds
+    bool drawLogoFile(const char* id, LGFX_Sprite* dst, float scale) {
+      char p[24];
+      logoFile(id, p, sizeof(p));
+      File f = WLED_FS.open(p, "r");
+      if (!f) return false;
+      size_t len = f.size();
+      bool ok = false;
+      uint8_t* buf = (len > 8 && len <= LOGO_MAX_BYTES) ? (uint8_t*)p_malloc(len) : nullptr;
+      if (buf && f.read(buf, len) == len) {
+        if (buf[0] == 0x89) ok = dst->drawPng(buf, len, 0, 0, 0, 0, 0, 0, scale, scale);
+        else if (buf[0] == 0xFF && buf[1] == 0xD8) ok = dst->drawJpg(buf, len, 0, 0, 0, 0, 0, 0, scale, scale);
+      }
+      f.close();
+      if (buf) p_free(buf);
+      return ok;
+    }
+
     // decodes the logo of a slot into _logoSpr; returns true when it can be shown
     bool loadLogo(int slot) {
       if (!_logoSprOk || !_slotLogoOn[constrain(slot, 1, MAX_SLOTS) - 1]) return false;
@@ -521,19 +541,8 @@ class ScalerLinkUsermod : public Usermod {
       if (strcmp(id, _logoShown) == 0) return _logoShownOk;
       strlcpy(_logoShown, id, sizeof(_logoShown));
       _logoShownOk = false;
-      char p[24];
-      logoFile(id, p, sizeof(p));
-      File f = WLED_FS.open(p, "r");
-      if (!f) return false;
-      size_t len = f.size();
-      uint8_t* buf = (len > 8 && len <= LOGO_MAX_BYTES) ? (uint8_t*)p_malloc(len) : nullptr;
-      if (buf && f.read(buf, len) == len) {
-        _logoSpr.fillSprite(0);
-        if (buf[0] == 0x89) _logoShownOk = _logoSpr.drawPng(buf, len, 0, 0);
-        else if (buf[0] == 0xFF && buf[1] == 0xD8) _logoShownOk = _logoSpr.drawJpg(buf, len, 0, 0);
-      }
-      f.close();
-      if (buf) p_free(buf);
+      _logoSpr.fillSprite(0);                 // transparent PNG areas stay black like the dial background
+      _logoShownOk = drawLogoFile(id, &_logoSpr, 1.0f);
       return _logoShownOk;
     }
 
